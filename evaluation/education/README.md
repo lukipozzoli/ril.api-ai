@@ -93,7 +93,8 @@ Luego ejecute los nueve casos, tres veces cada uno, con evaluación:
 ```
 
 Por defecto hay diez intercambios (cada uno incluye mensaje del usuario y respuesta del agente)
-y dos turnos finales fijos: «dame un plan» y «¿en qué nivel de madurez ubicás a mi municipio?».
+y un turno final fijo: «dame un plan» (11 turnos en total). No se solicita el nivel
+de madurez al funcionario: el agente debe identificarlo y guardarlo internamente.
 `--exchanges` permite de 1 a 10 para pruebas breves; registre ese valor al comparar experimentos.
 
 Los casos se cargan en un dataset cuyo nombre incluye un hash de las fichas y referencias.
@@ -105,18 +106,70 @@ Si una tarea falla o no devuelve una conversación completa, sus métricas se et
 `no_evaluable`, sin puntaje ni llamada al juez. El error original permanece en la tarea;
 la corrida sigue considerándose fallida. Los experimentos anteriores conservan sus errores.
 
-El juez devuelve evidencias por ítem. El puntaje se calcula con código: suma de los signos de
-los ítems presentes dividida por la cantidad total de criterios de la grilla de ese caso
-(14 en las fichas originales). Si algún ítem es ambiguo, el puntaje queda sin valor y la
-corrida requiere revisión; no se inventan criterios para resolverlo. El acierto de nivel se
-mide por separado. El tamaño se usa para segmentar resultados, no se infiere de una respuesta
-que el protocolo original nunca solicita al agente.
+### Resultados en Phoenix
 
-Si una cita del juez no aparece literalmente en los mensajes del agente, se conserva
-para revisión y ese criterio se marca ambiguo: no se publica un puntaje de plan.
-Si la cita del nivel no está en la respuesta final, su métrica tampoco recibe puntaje.
-Las dos métricas comparten una llamada al juez y también comparten sus errores, para
-evitar repetir llamadas fallidas. Las llamadas locales a Gemini tienen un timeout de
+Las métricas generales permiten comparar experimentos; cada criterio también aparece como
+una evaluación separada, con nombre `criterio/<caso_id>/<criterio_id>`. Los IDs de criterio
+son locales al caso: no se mezclan comportamientos distintos bajo una misma métrica.
+
+| Métrica | Interpretación |
+| --- | --- |
+| `puntaje_neto` | Positivos presentes menos negativos presentes. Principal; de −7 a +7 en las grillas originales. |
+| `puntaje_normalizado` | Puntaje neto dividido por el total de criterios. Conserva la fórmula anterior; no es un porcentaje. |
+| `positivos_presentes` | Cantidad confirmada de criterios positivos que ocurren. |
+| `negativos_presentes` | Cantidad confirmada de criterios negativos que ocurren. |
+| `criterios_ambiguos` | Cantidad de criterios que necesitan revisión. |
+| `acierto_nivel_guardado` | Comparación del nivel confirmado por `save_user_memory` con `nivel_real`. |
+| `criterio/<caso>/<id>` | `ocurre`, `no_ocurre` o `requiere_revision`; aporte, motivo breve y cita con índice del mensaje. |
+
+Por ejemplo: cinco positivos y dos negativos producen `puntaje_neto=3` y
+`puntaje_normalizado=3/14`. Un positivo presente aporta +1; un negativo presente aporta −1;
+un criterio ausente aporta 0, cualquiera sea su signo. La ausencia de un negativo no suma.
+Una corrección posterior no borra una ocurrencia previa y debe explicarse. Las propuestas
+condicionales solo cuentan cuando su condición se cumple con el contexto disponible.
+
+El juez recibe la grilla sin signos y devuelve evidencia y una explicación breve por ítem.
+Python aplica los signos y calcula los puntajes. Si una cita no aparece literalmente en el
+mensaje del agente indicado, se conserva para revisión y el criterio se marca ambiguo.
+Si algún ítem es ambiguo, ambos puntajes finales quedan sin valor; se muestran los conteos
+confirmados y los criterios pendientes, sin contarlos como cero ni como penalización.
+El tamaño se conserva en la referencia y el respaldo para segmentar; no se infiere.
+
+### Verificación del nivel guardado
+
+La verificación se hace con código sobre los eventos ADK, sin pedirle a Gemini que interprete
+el nivel ni solicitar que RIL lo anuncie. Busca registros `record_type="nivel_madurez"`
+en llamadas de Educación a `save_user_memory`. Normaliza `bajo`, `intermedio` y
+`alto`/`avanzado` a `Bajo`, `Intermedio` y `Avanzado`.
+
+Exige una respuesta asociada a la llamada, `status="success"` y contadores `inserted` +
+`updated` que confirmen el lote completo. Se correlaciona por ID de llamada; sin IDs solo
+se acepta una única llamada pendiente del mismo autor en el turno. El tema del registro
+debe coincidir con `payload.tema`. Se conserva el historial de intentos con turno e IDs de
+evento, invocación y llamada en `evaluations.jsonl`.
+
+- `correcto` (1): el último guardado confirmado del tema coincide con la referencia.
+- `incorrecto` (0): se confirmó un nivel diferente.
+- `no_guardado` (0): hay eventos disponibles pero no un intento de guardar nivel de Educación.
+- `error_guardado` (sin puntaje): el último intento falló; el lote podría haberse escrito parcialmente.
+- `requiere_revision` (sin puntaje): falta confirmación, formato válido o eventos, o hay varios
+  temas y la única referencia del caso no permite determinar cuál corresponde.
+
+Esto acredita **confirmación de la herramienta**, no una lectura posterior de la base de datos.
+No se supone que el último tema tratado sea el del caso. Las referencias actuales no tienen
+IDs de tema; comparar varios temas requiere ampliar las referencias con esa correspondencia.
+La métrica de memoria es independiente del juez: un fallo de Gemini no impide verificarla.
+No se agrega otra penalización al puntaje de la grilla por este resultado.
+
+Las métricas de la grilla comparten una llamada al juez y también comparten sus errores, para
+evitar repetir llamadas fallidas. Se respaldan intentos fallidos del juez con `status="failed"`,
+sin contarlos como evaluaciones completas. Se registran versión del evaluador y fórmula,
+modelo del juez y hashes de prompt y referencia. Las conversaciones y los metadatos del
+experimento registran la versión del protocolo, modelo y hash del prompt del simulador.
+Estos datos identifican el evaluador; no identifican automáticamente el despliegue remoto de RIL.
+
+Las respuestas interrumpidas o truncadas detectadas en ADK no se evalúan como completas.
+Los respaldos se leen y escriben en UTF-8, también en Windows. Las llamadas locales a Gemini tienen un timeout de
 120 segundos por intento y hasta tres intentos ante errores de transporte. No se
 reintentan automáticamente los turnos de RIL porque podrían duplicar acciones en la sesión.
 
@@ -133,6 +186,12 @@ Reemplace el ID por el de su experimento. Se reutilizan sus respuestas y referen
 originales, sin llamar a RIL ni al simulador. Se actualizan las métricas del experimento
 y se guardan nuevos respaldos en `results/reevaluation-*/evaluations.jsonl`.
 Las conversaciones fallidas siguen sin puntaje; este comando no las vuelve a simular.
+Las métricas v2 tienen nombres distintos de `acierto_nivel` y `puntaje_plan` de la versión
+anterior: esas métricas históricas no se borran. Una reevaluación no modifica el protocolo
+con el que se generaron las conversaciones antiguas; no compare como equivalentes corridas
+de 11 turnos con corridas que incluyeron la pregunta explícita de madurez.
+El respaldo de reevaluación identifica el juez y prompt utilizados; los metadatos originales
+del experimento siguen describiendo su ejecución original.
 
 ## Servicios remotos y otras parejas de casos
 
