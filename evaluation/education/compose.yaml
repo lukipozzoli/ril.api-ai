@@ -1,12 +1,16 @@
 name: ril-education-evaluation
 services:
   phoenix:
-    image: arizephoenix/phoenix:${PHOENIX_VERSION:-latest}
+    image: arizephoenix/phoenix:${PHOENIX_VERSION:-version-20.22.0}
     ports:
       - "127.0.0.1:${PHOENIX_PORT:-6006}:6006"
     environment:
       PHOENIX_WORKING_DIR: /data
       PHOENIX_HOST: 0.0.0.0
+      PHOENIX_ALLOW_EXTERNAL_RESOURCES: "false"
+      PHOENIX_ALLOWED_SANDBOX_PROVIDERS: NONE
+      PHOENIX_DISABLE_AGENT_ASSISTANT: "true"
+      PHOENIX_ENABLE_MCP_SERVER: "false"
     volumes:
       - phoenix-data:/data
     restart: unless-stopped

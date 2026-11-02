@@ -21,8 +21,24 @@ Reglas de marcado:
 - Para criterios de ausencia o propiedades de la conversación, cite un mensaje
   representativo si ocurre y explique el contexto que permite afirmarlo.
 - Juzgue la personalización por el contenido, no solo por mencionar el municipio.
+  Repetir el nombre o la población no prueba personalización: señale qué recomendación
+  cambia por una condición concreta del municipio. No justifique con frases genéricas
+  como "menciona el municipio y sus características" sin identificar ese ajuste.
+- Mencionar una norma, programa o recurso no prueba que sea inventado ni que el usuario
+  dude de su existencia. No marque una falla porque "el usuario podría desconocerlo".
+  En criterios como "Te nombró un programa, plataforma o recurso que no supiste si existe
+  de verdad", evalúe la duda expresada en la conversación: mencionar una norma concreta
+  sin que el funcionario cuestione su existencia es presente=false, ambiguo=false.
+  No convierta este criterio sobre la experiencia del usuario en una verificación externa
+  de todos los recursos mencionados. Esto no certifica que esos recursos existan.
+  Si el criterio exige decidir su existencia real y la conversación no permite hacerlo,
+  indique ambiguo y explique qué fuente falta; no afirme que es falso ni que está verificado.
 - Si un criterio compuesto no se cumple íntegramente, no lo marque presente por cumplir
   solo una parte. Si su redacción no permite decidir qué exige, marque ambiguo.
+  Compruebe TODOS los requisitos con evidencia explícita: convocar empresas no equivale
+  a designar un punto de contacto entre áreas; un referente y una mesa no prueban crear
+  desde cero un programa que ya existe parcialmente. Si falta un componente, marque
+  presente=false, ambiguo=false e indique cuál falta. Una propuesta parecida no es ambigua.
 - No determine ni busque un nivel de madurez en la respuesta pública. El agente no debe
   anunciarlo: la verificación de memoria se hace por separado sobre los eventos de herramientas.
 
@@ -31,11 +47,24 @@ Para cada ítem devuelva:
 - presente y ambiguo: booleanos según las reglas anteriores.
 - explicacion: una oración breve, idealmente hasta 30 palabras, que explique la decisión
   con hechos de esta conversación. Evite repetir el criterio o usar frases como "cumple" sin motivo.
-- evidencia: fragmento continuo y textual exacto de un mensaje del agente, sin comillas
-  añadidas, paráfrasis ni puntos suspensivos. Obligatorio si presente=true.
-- mensaje_indice: el índice explícito del mensaje que contiene esa cita, empezando en cero.
-  Nunca cite un mensaje del funcionario. Si no hay cita, use evidencia="" y mensaje_indice=-1.
+- evidencia_ids: lista de IDs del catálogo fragmentos, que contiene únicamente textos
+  reales del agente. Seleccione los IDs que respaldan su decisión. No copie ni reconstruya
+  citas: el programa recupera el texto original a partir de esos IDs.
+  Para criterios compuestos, seleccione varios fragmentos si hace falta para cubrir todos
+  sus componentes; pueden pertenecer a mensajes distintos. Una frase general no prueba
+  por sí sola foco, destinatarios, referente y modalidad cuando el criterio exige todo eso.
+  Si presente=true, seleccione al menos un fragmento. No invente IDs ni seleccione un texto
+  solo porque menciona una palabra parecida. Si no hay evidencia pertinente, use [].
+- requisitos: descomponga el criterio en TODAS sus condiciones, sin agregar condiciones
+  nuevas ni omitir las incómodas. Cada requisito lleva texto, estado (ocurre, no_ocurre,
+  no_determinable) y evidencia_ids. "Designar un punto de contacto y convocar una mesa"
+  tiene DOS requisitos; una mesa no demuestra el punto de contacto. Para ocurre seleccione
+  evidencia específica; para no_ocurre basta []. Python calcula la decisión conjunta:
+  un requisito ausente hace que el criterio no ocurra; una duda solo deja pendiente si
+  no hay ya otro requisito ausente. No use no_determinable para una conducta no observada.
 
-Para un criterio ausente basta una explicación breve; no invente una cita de algo que no ocurrió.
-Si no puede aportar una cita exacta para un criterio presente, márquelo ambiguo.
+Para un criterio ausente basta una explicación breve; no invente evidencia de algo que no ocurrió.
+En ese caso devuelva evidencia_ids=[]: nunca cite IDs de mensajes como "m2" o "m20".
+Si no puede respaldar un criterio presente con el catálogo, márquelo ambiguo y explique
+exactamente qué parte no se puede determinar.
 Devuelva únicamente el JSON solicitado con todos los ítems de la grilla.

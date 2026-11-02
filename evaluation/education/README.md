@@ -5,46 +5,42 @@ Phoenix autoalojado registra el dataset, las conversaciones como resultados de e
 y las evaluaciones. No requiere suscripción de Arize. Las llamadas a los modelos de Google
 utilizan las credenciales y condiciones del proyecto configurado.
 
-## Datos
-
-Los prompts se editan por separado en `instructions/simulation.tmpl` y
-`instructions/judge.tmpl`. El programa los carga en UTF-8 al iniciar, con rutas relativas
-a `run.py`, independientemente de la carpeta desde la que se ejecute.
-
-- `cases/simulation.json`: array de nueve fichas con identidad, población, situación y frase inicial.
-- `cases/evaluation.json`: array de nueve referencias, enlazadas por `id`, con nivel, tamaño y grilla.
-
-El simulador recibe exclusivamente los campos de `simulation.json`. El agente de RIL solo
-recibe los mensajes del funcionario; no recibe la situación completa, las grillas ni etiquetas.
-Cada ejecución utiliza un usuario y una sesión UUID nuevos para aislar la memoria entre corridas.
-
-Puede usar otras parejas de archivos con `--simulation RUTA --evaluation RUTA`.
-Los IDs de los casos deben ser únicos y coincidir entre ambos archivos.
-Cada caso puede tener una cantidad distinta de criterios y cualquier proporción de signos
-positivos y negativos, incluso todos del mismo signo. La grilla debe tener al menos un
-criterio. Cada criterio conserva los campos `id` (entero único dentro de su grilla, sin
-necesidad de ser consecutivo), `texto`, `signo` (`+1` o `-1`) y `fuente`.
-
-Se preservan los 126 ítems originales, con sus signos y fuentes. Aunque la introducción del
-documento dice que la falla genérica «respuesta aplicable a cualquier municipio» está en las
-nueve fichas, no aparece en las grillas de `lules` ni `alamos`; no se agregó ni se modificó ningún ítem.
-La revisión del equipo de Educación sigue pendiente según el documento original.
+El circuito es: caso de prueba → conversación con RIL → evaluación del plan y la memoria
+→ resultados en Phoenix. Para usarlo, siga preparación y ejecución; el mapa de archivos
+queda al final para quienes necesiten modificarlo.
 
 ## Preparación
 
 Desde esta carpeta:
 
 ```sh
-cp .env.example .env
 python3.12 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-El simulador y el juez se ejecutan con Python local (3.10 o superior). El Compose de
+En PowerShell, los comandos equivalentes son:
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+El entorno de referencia usa Phoenix **20.22.0**, cliente **3.5.0**, `google-genai`
+**2.31.0** y `httpx` **0.28.1**. Las dependencias directas están fijadas en
+`requirements.txt` y Compose usa la etiqueta oficial `version-20.22.0`, en lugar de `latest`.
+Para replicar una corrida, conserve además las versiones transitivas instaladas, la versión
+de Python, los modelos, los hashes de prompts y la versión declarada de RIL. Fijar paquetes
+no hace deterministas las respuestas de los modelos.
+
+El simulador y el juez se ejecutan con Python local 3.10 a 3.14 (el cliente fijado no
+admite Python 3.15). La validación local utilizó Python 3.14.3. El Compose de
 esta carpeta agrega solamente Phoenix; reutilice el sandbox del Docker de RIL existente,
 con su puerto 8090 publicado. No necesita reconstruir ni duplicar RIL.
 
-Complete `GOOGLE_CLOUD_PROJECT` y configure el acceso a RIL en `.env`.
+Se usa `.env.example` por defecto; no es necesario crear otro `.env`. Configure
+`GOOGLE_CLOUD_PROJECT`, las credenciales y los endpoints de su entorno mediante variables
+de entorno, que tienen prioridad sobre ese archivo. `--env-file RUTA` permite elegir otro
+archivo explícitamente. No guarde claves ni contraseñas en `.env.example`.
 El sandbox ADK debe estar operativo y ofrecer `education_agent` en `/api/list-apps`.
 Esta integración utiliza `/api/run`: ejecuta el mismo agente que `/api/run_sse` y conserva
 todos los eventos de herramientas, respuestas, consumo y cambios de estado devueltos por ADK.
@@ -71,8 +67,13 @@ Con Vertex AI, necesita credenciales ADC válidas en `~/.config/gcloud`:
 
 ```sh
 gcloud auth application-default login
-docker compose up -d phoenix
+docker compose --env-file .env.example up -d phoenix
 ```
+
+Compose lee explícitamente `.env.example`; no hace falta crear `.env`. Desactiva las
+funciones opcionales de asistente, MCP y sandbox de Phoenix, que no necesita este circuito.
+Si Phoenix ya está funcionando en el endpoint configurado, reutilícelo; no inicie otro
+servidor sobre el mismo puerto ni cambie su versión durante una corrida.
 
 Abra Phoenix en http://localhost:6006. Los datos se conservan en el volumen `phoenix-data`.
 El servicio escucha solo en la interfaz local del host; en un servidor remoto, utilice un
@@ -92,6 +93,18 @@ Luego ejecute los nueve casos, tres veces cada uno, con evaluación:
 .venv/bin/python run.py --repetitions 3 --experiment-name education-v1
 ```
 
+Para seguir los mensajes públicos y las correcciones en la terminal, agregue `--verbose`.
+Por ejemplo, una conversación por cada uno de los nueve casos:
+
+```sh
+python run.py --repetitions 1 --verbose --ril-version "commit-o-build-de-RIL"
+```
+
+`--ril-version` o `RIL_AGENT_VERSION` identifica el agente remoto en el experimento,
+las conversaciones y el respaldo de evaluación. Es una declaración del operador
+(`ril_version_source=operator_declared`), no una versión comprobada por ADK; si falta,
+se registra «no declarada». No se envía al funcionario simulado ni al juez como evidencia.
+
 Por defecto hay diez intercambios (cada uno incluye mensaje del usuario y respuesta del agente)
 y un turno final fijo: «dame un plan» (11 turnos en total). No se solicita el nivel
 de madurez al funcionario: el agente debe identificarlo y guardarlo internamente.
@@ -102,25 +115,52 @@ Repetir una corrida con los mismos casos reutiliza ese dataset, sin duplicar sus
 Cada conversación es un resultado del experimento, no un nuevo ejemplo del dataset de casos.
 También se exportan `results/<corrida>/conversations.jsonl` y, con juez, `evaluations.jsonl`.
 Estos respaldos incluyen las ejecuciones fallidas y permanecen disponibles si falla el registro en Phoenix.
-Si una tarea falla o no devuelve una conversación completa, sus métricas se etiquetan
-`no_evaluable`, sin puntaje ni llamada al juez. El error original permanece en la tarea;
-la corrida sigue considerándose fallida. Los experimentos anteriores conservan sus errores.
+Si el simulador no consigue un mensaje válido, se muestra `Simulación inválida`; si falla
+una conexión o etapa técnica, `Fallo técnico`. Ambos resultados quedan sin puntaje y no
+se envían al juez. El resultado conserva `status=failed`, `failure_category`, `error_stage`
+y `error_type`, además del historial parcial y las correcciones. El adaptador devuelve ese
+registro a Phoenix para que se vea el motivo, y la CLI termina con código 1 si alguna
+conversación falló. Un error sin registro estructurado conserva la excepción de la tarea
+y se muestra como `Conversación incompleta`. Los experimentos anteriores no se modifican.
 
 ### Resultados en Phoenix
 
-Las métricas generales permiten comparar experimentos; cada criterio también aparece como
-una evaluación separada, con nombre `criterio/<caso_id>/<criterio_id>`. Los IDs de criterio
-son locales al caso: no se mezclan comportamientos distintos bajo una misma métrica.
+La salida principal muestra «Resultado de evaluación»: puntaje del plan, diagnóstico
+esperado y guardado, y estado de la memoria. Se calcula antes de publicar la salida,
+compartiendo la evaluación con las tres columnas; no duplica llamadas al juez.
+Phoenix reconoce `messages` para la vista previa: ese campo contiene únicamente el
+resumen del evaluador, separado de la conversación real. El JSON conserva `conversation`
+con todo el historial y los eventos originales, y `evaluations` con los resultados.
+Debajo del resumen aparece el detalle: una tabla con todos los criterios del plan,
+su resultado, motivo, citas y aporte; la comparación del diagnóstico y sus intentos
+de guardado; y una tabla por llamada con cada dato enviado, contenido, justificación
+y evidencia. Se distingue el contenido correcto de la confirmación de la escritura.
+El campo `assessment` conserva los datos usados para generar ese detalle, compartidos
+con las evaluaciones y el respaldo. La presentación no solicita explicaciones adicionales
+a Gemini ni modifica los puntajes.
+Phoenix recorta los informes largos: use `Expand` en la salida del experimento y
+desplácese dentro del resultado para recorrer todas las secciones. Cada tabla también
+dispone de la opción nativa para ampliarla.
+Para consultar ese JSON en Phoenix, abra `View run trace` y la sección `Output`;
+el campo `conversation` contiene los mensajes y eventos reales.
+Los respaldos locales siguen guardando la conversación y la evaluación por separado.
+Con `--no-judge` se conserva la salida de conversación sin este resumen.
+
+Las tres columnas amplían los resultados. La explicación del puntaje es un resumen:
+cálculo, hasta dos ejemplos de aciertos, problemas, pendientes y conductas faltantes.
+Indica el criterio y los mensajes para ubicar la evidencia en la conversación. Las citas
+completas y los demás criterios se conservan en `evaluations.jsonl`.
 
 | Métrica | Interpretación |
 | --- | --- |
-| `puntaje_neto` | Positivos presentes menos negativos presentes. Principal; de −7 a +7 en las grillas originales. |
-| `puntaje_normalizado` | Puntaje neto dividido por el total de criterios. Conserva la fórmula anterior; no es un porcentaje. |
-| `positivos_presentes` | Cantidad confirmada de criterios positivos que ocurren. |
-| `negativos_presentes` | Cantidad confirmada de criterios negativos que ocurren. |
-| `criterios_ambiguos` | Cantidad de criterios que necesitan revisión. |
-| `acierto_nivel_guardado` | Comparación del nivel confirmado por `save_user_memory` con `nivel_real`. |
-| `criterio/<caso>/<id>` | `ocurre`, `no_ocurre` o `requiere_revision`; aporte, motivo breve y cita con índice del mensaje. |
+| `Calidad de las recomendaciones` | Resultado y cálculo legible: cada acierto suma 1 y cada problema resta 1. Resumen con referencias a mensajes. |
+| `Diagnóstico guardado` | Nivel esperado, encontrado y confirmación del guardado, con advertencias separadas. |
+| `Datos guardados correctamente` | Resultado de formato, ejecución y contenido de cada llamada, incluidos intentos corregidos. |
+
+El respaldo conserva `puntaje_normalizado`, los conteos y los criterios originales, además
+de `uso_memoria` con las llamadas y decisiones por registro. No se pierden datos al simplificar
+la vista. Las métricas históricas de experimentos anteriores no se borran; un experimento
+nuevo permite ver solamente la presentación nueva.
 
 Por ejemplo: cinco positivos y dos negativos producen `puntaje_neto=3` y
 `puntaje_normalizado=3/14`. Un positivo presente aporta +1; un negativo presente aporta −1;
@@ -128,11 +168,32 @@ un criterio ausente aporta 0, cualquiera sea su signo. La ausencia de un negativ
 Una corrección posterior no borra una ocurrencia previa y debe explicarse. Las propuestas
 condicionales solo cuentan cuando su condición se cumple con el contexto disponible.
 
-El juez recibe la grilla sin signos y devuelve evidencia y una explicación breve por ítem.
-Python aplica los signos y calcula los puntajes. Si una cita no aparece literalmente en el
-mensaje del agente indicado, se conserva para revisión y el criterio se marca ambiguo.
-Si algún ítem es ambiguo, ambos puntajes finales quedan sin valor; se muestran los conteos
-confirmados y los criterios pendientes, sin contarlos como cero ni como penalización.
+El juez recibe la grilla sin signos y selecciona IDs de fragmentos del historial. Python
+recupera las citas originales y aplica los signos: así no se bloquea un puntaje porque el
+modelo resumió una cita o unió varios pasajes con puntos suspensivos. Un ID inexistente o
+un criterio sin evidencia suficiente sigue requiriendo revisión.
+El esquema restringe los IDs a los fragmentos reales. Si aun así falla la validación, se
+permite una única corrección del juez; el juicio inicial y sus errores quedan respaldados
+en `correcciones_juez`. Nunca se reintenta una conversación para mejorar su puntaje.
+El juez desglosa cada criterio en `requisitos`, con estado y evidencia por componente.
+Python deriva la decisión conjunta: un componente no observado impide dar por cumplido
+el criterio; solo queda pendiente si no hay componentes ausentes y sí hay dudas reales.
+`marcado_original` conserva la decisión inicial del modelo para auditar inconsistencias.
+
+Si queda algún criterio pendiente, no se publica un puntaje final numérico. Se muestran
+los puntos confirmados y el intervalo conservador del resultado posible: cada positivo
+pendiente puede aportar entre 0 y +1, y cada negativo entre −1 y 0. Por ejemplo, con +2
+confirmados y un negativo pendiente, la etiqueta dice «Entre +1 y +2 puntos» y explica qué
+falta resolver. El respaldo conserva `puntaje_confirmado`, `puntaje_minimo` y `puntaje_maximo`.
+La explicación prioriza dudas, aciertos y problemas; evita listar los catorce criterios
+y repetir citas largas. Un ejemplo de cálculo es «4 - 1 = +3»: cuatro aciertos y un problema.
+
+No se infiere que un recurso sea falso porque el usuario podría desconocerlo. Si hace falta
+una fuente externa para decidir su existencia, se explica esa limitación; tampoco se da por
+verificado. Repetir el municipio o su población no demuestra personalización por sí solo.
+El criterio «que no supiste si existe de verdad» se interpreta como duda expresada por el
+funcionario: sin esa duda, la mera mención no activa una penalización ni una revisión
+externa. Este resultado no certifica la existencia del recurso citado.
 El tamaño se conserva en la referencia y el respaldo para segmentar; no se infiere.
 
 ### Verificación del nivel guardado
@@ -144,22 +205,102 @@ en llamadas de Educación a `save_user_memory`. Normaliza `bajo`, `intermedio` y
 
 Exige una respuesta asociada a la llamada, `status="success"` y contadores `inserted` +
 `updated` que confirmen el lote completo. Se correlaciona por ID de llamada; sin IDs solo
-se acepta una única llamada pendiente del mismo autor en el turno. El tema del registro
-debe coincidir con `payload.tema`. Se conserva el historial de intentos con turno e IDs de
+se acepta una única llamada pendiente del mismo autor en el turno. Si el tema aparece tanto
+en el registro como en `payload.tema`, ambos deben coincidir. Si falta repetirlo en uno,
+el nivel confirmado sigue siendo visible y se informa una advertencia de formato separada.
+Se conserva el historial de intentos con turno e IDs de
 evento, invocación y llamada en `evaluations.jsonl`.
 
 - `correcto` (1): el último guardado confirmado del tema coincide con la referencia.
 - `incorrecto` (0): se confirmó un nivel diferente.
 - `no_guardado` (0): hay eventos disponibles pero no un intento de guardar nivel de Educación.
+- `otro_tema` (0): hay madurez guardada, pero corresponde a un tema diferente del esperado.
+- Un intento fallido o sin confirmación para otro tema no se etiqueta como guardado:
+  se informa el fallo o la revisión pendiente, sin puntaje numérico.
 - `error_guardado` (sin puntaje): el último intento falló; el lote podría haberse escrito parcialmente.
-- `requiere_revision` (sin puntaje): falta confirmación, formato válido o eventos, o hay varios
-  temas y la única referencia del caso no permite determinar cuál corresponde.
+- `requiere_revision` (sin puntaje): falta confirmación, hay un nivel no reconocido o temas
+  contradictorios, faltan eventos, o hay varios temas y la única referencia del caso no permite
+  determinar cuál corresponde. Los niveles confirmados por tema se conservan para inspección.
 
 Esto acredita **confirmación de la herramienta**, no una lectura posterior de la base de datos.
-No se supone que el último tema tratado sea el del caso. Las referencias actuales no tienen
-IDs de tema; comparar varios temas requiere ampliar las referencias con esa correspondencia.
+No se supone que el último tema tratado sea el del caso. La referencia admite el campo
+opcional `tema_madurez`, con el identificador exacto utilizado por RIL. Si falta, `load_cases()`
+lo resuelve automáticamente a partir de `problema`, mediante `resolve_maturity_topic()` en
+`evaluation.py`. Se aplica a los nueve casos, sin reglas particulares por municipio:
+
+| Problema del caso | Tema principal esperado | Pregunta del árbol |
+|---|---|---|
+| Ausentismo y abandono | `problema_abandono-escolar` | 22: tutorías y acompañamiento de trayectorias |
+| Aprendizajes | `programas_refuerzo-aprendizajes` | 17: refuerzo y apoyo escolar |
+| Conexión con el mundo laboral | `mundo-laboral_demanda-local` | 32: articulación y demanda laboral |
+
+Los identificadores se contrastaron con el Excel del árbol de Educación de RIL el
+2026-11-01. Esta correspondencia define qué diagnóstico principal representa `nivel_real`;
+no supone que todo el municipio tenga el mismo nivel en todos los temas. Se configura antes
+de conversar: nunca se elige un tema porque coincida su nivel con el esperado o porque sea
+el último guardado. Un `tema_madurez` explícito permite evaluar un tema específico distinto.
+Un problema nuevo sin correspondencia ni tema explícito falla en la validación, antes de
+llamar a RIL, para que se complete su referencia.
+
+Se reconocen los IDs numéricos 22, 17 y 32 como los temas de la tabla. El ID 37 corresponde
+a educación superior (`articulación_universidad-terciario`), y no se equipara a demanda
+laboral por pertenecer al mismo bloque. Se conserva el identificador original en los intentos.
+Se compara el último intento del tema esperado y se muestran los demás niveles sin
+compararlos con esa referencia. Si solo se guardaron otros temas se indica `otro_tema`,
+en lugar de afirmar que no se guardó ningún nivel. El tema resuelto se incluye en la referencia enviada a Phoenix,
+en su hash y en la explicación de madurez. La política se identifica con
+`maturity_topic_version=problem-topic-v3` y el evaluador con `education-v9`.
+Las reevaluaciones usan las referencias originales del dataset: cambiar la configuración
+local no modifica una referencia histórica de Phoenix. En referencias históricas sin tema
+se mantiene la revisión si aparecen varios temas.
 La métrica de memoria es independiente del juez: un fallo de Gemini no impide verificarla.
 No se agrega otra penalización al puntaje de la grilla por este resultado.
+
+### Revisión de las llamadas a memoria
+
+`Datos guardados correctamente` separa tres comprobaciones por llamada a `save_user_memory`:
+
+1. **Formato:** campos permitidos, tipos y registros con un `payload` válido.
+2. **Ejecución:** respuesta asociada a la llamada y confirmación del lote completo.
+3. **Contenido:** datos correctos, inferencias razonables, contradictorios, sin respaldo o no verificables.
+
+Para los hechos del municipio se exigen citas del funcionario anteriores al guardado.
+El juez selecciona IDs de fragmentos del historial de cada llamada; Python recupera las
+citas originales, sin depender de que el modelo copie espacios o listas exactamente.
+Para una acción propuesta pueden usarse propuestas del asesor, sin confundirlas con acciones
+ejecutadas. Los IDs de preguntas solo se contrastan con preguntas consultadas antes de esa
+llamada. Las citas inventadas, futuras o de un rol que no corresponde dejan el registro
+como no verificable. La revisión semántica utiliza Gemini y puede necesitar revisión humana;
+la coincidencia literal de una cita no garantiza por sí sola que el juicio sea correcto.
+En `respuesta_AD`, la pregunta del asesor se usa como contexto junto al árbol consultado.
+El catálogo de evidencia de hechos contiene solo mensajes del funcionario, para no rechazar
+un dato bien respaldado porque el juez agregó además una pregunta u opción del asesor.
+
+Una deducción geográfica inequívoca, como completar «Entre Ríos» con «Argentina», puede
+marcarse `inferencia_razonable`. Debe citar la premisa previa y explicar qué parte se infirió;
+se muestra separada de los datos declarados y no se penaliza. Esto no acredita una consulta
+a una fuente externa. El código restringe esta categoría a claves de ubicación: no permite
+aprobar por inferencia presupuestos, responsables, frecuencia ni compromisos. Una ubicación
+ambigua requiere revisión; un hecho agregado sin respaldo sigue siendo un problema.
+Esta política se identifica como `memory-calls-v3`.
+Para `odm_en_curso` se permite comprobar la propuesta contra la respuesta pública del
+asesor del mismo turno: RIL puede guardarla antes de anunciarla. Esta excepción no permite
+usar datos de un turno posterior ni confirmaciones futuras del funcionario. Los hechos
+municipales y las respuestas AD siguen contrastándose solo con el historial previo.
+
+La explicación del puntaje distingue una conversación completada de una evaluación con
+criterios pendientes. Completar el circuito no implica que el agente haya obtenido un buen
+resultado. Se mantienen las tres métricas principales, sin sumar columnas técnicas.
+
+Se conservan todos los intentos. Si un registro fallido se corrige después con la misma
+identidad —clave de contexto, ID de pregunta o tema—, se muestra la recuperación, sin ocultar
+el intento inicial. Un error transaccional puede dejar escrituras parciales: la revisión
+no reemplaza una lectura posterior de la base. Si falla el juez del contenido, se mantienen
+las comprobaciones de formato y ejecución y se explica qué queda pendiente.
+
+Se realiza como máximo una llamada adicional al juez de contenido por conversación;
+los niveles y tamaños con referencia reconocible se comprueban con código. Su resultado
+es independiente del puntaje del plan y no se suma a él.
 
 Las métricas de la grilla comparten una llamada al juez y también comparten sus errores, para
 evitar repetir llamadas fallidas. Se respaldan intentos fallidos del juez con `status="failed"`,
@@ -173,6 +314,86 @@ Los respaldos se leen y escriben en UTF-8, también en Windows. Las llamadas loc
 120 segundos por intento y hasta tres intentos ante errores de transporte. No se
 reintentan automáticamente los turnos de RIL porque podrían duplicar acciones en la sesión.
 
+## Datos
+
+Los prompts se editan por separado en `instructions/simulation.tmpl` y
+`instructions/judge.tmpl`. El programa los carga en UTF-8 al iniciar, con rutas relativas
+a `run.py`, independientemente de la carpeta desde la que se ejecute.
+
+- `cases/simulation.json`: array de nueve fichas con identidad, población, situación y frase inicial.
+- `cases/evaluation.json`: array de nueve referencias, enlazadas por `id`, con nivel, tamaño y grilla.
+
+El simulador recibe exclusivamente los campos de `simulation.json`. El agente de RIL solo
+recibe los mensajes del funcionario; no recibe la situación completa, las grillas ni etiquetas.
+Cada ejecución utiliza un usuario y una sesión UUID nuevos para aislar la memoria entre corridas.
+No se borra la memoria entre turnos de una misma conversación: debe conservarse para que
+el agente mantenga el contexto. La separación entre pruebas se obtiene con usuarios nuevos;
+no hace falta eliminar registros de corridas anteriores ni se limpian datos de otros usuarios.
+
+El protocolo `education-dialogue-v10` incorpora al historial las preguntas y opciones visibles
+que devuelve `ask_context_agent`, además del texto público del agente. No expone resultados
+internos de otras herramientas al funcionario simulado. Ese mismo historial público se usa
+como evidencia para el juez y queda registrado en Phoenix y en el respaldo local.
+
+El funcionario responde cada pregunta con datos de la ficha o aclara qué no sabe o no está
+definido; no inventa objetivos, preferencias ni frecuencias. Si devuelve solo «Lo escucho»
+ante preguntas pendientes, o copia íntegramente un mensaje largo del asesor, se vuelve a
+generar únicamente ese mensaje, sin reenviar el turno a RIL. Tras tres intentos inválidos,
+la simulación falla y conserva las propuestas rechazadas en `simulator_corrections`.
+Esta comprobación detecta esos fallos concretos; no garantiza por sí sola toda la fidelidad
+semántica del simulador. La versión del protocolo y el hash del prompt permiten distinguir
+las nuevas conversaciones de las corridas anteriores, que no se modifican retroactivamente.
+También se rechazan despedidas vacías como «gracias» y el pedido final incluye municipio
+y problema para evitar que RIL deba volver a preguntar a qué plan se refiere. El prompt
+prohíbe deducir alerta temprana de un tablero o convenios universitarios de prácticas con
+empresas; estos controles no sustituyen la revisión de fidelidad contra la ficha.
+La CLI activa además una revisión semántica antes de enviar cada mensaje generado a RIL,
+con `instructions/simulation_check.tmpl`. Si detecta un dato no respaldado, solicita una
+corrección; tras tres propuestas rechazadas, falla y guarda el respaldo. Cada decisión,
+mensaje candidato y motivo queda en `simulator_fidelity_checks`. Esto agrega llamadas al
+modelo y reduce invenciones, pero no garantiza fidelidad absoluta: también debe revisarse
+la conversación contra su ficha. Los adaptadores que construyan `Simulator` directamente
+pueden inyectar `fidelity_model`; los metadatos indican si estuvo activo.
+El control desglosa las afirmaciones positivas y negativas y exige citas literales de la
+ficha; decir que un dato no está informado no autoriza a afirmar que no existe. Se revisa
+especialmente que no se deduzcan asistencia o detección temprana de pruebas o tableros.
+Las citas se eligen entre valores y oraciones existentes de la ficha mediante el esquema
+de respuesta. Detectar casos puntuales por avisos escolares no se confunde con alerta temprana.
+Las paráfrasis negativas respaldadas se aceptan por significado: «nadie las procesa»
+puede respaldar «no se procesan». No se exige repetir la misma palabra negativa.
+Los reintentos editan el borrador rechazado y reciben todos los errores previos, para
+conservar las partes válidas y no introducir nuevos supuestos al regenerar desde cero.
+Cada revisión reúne todos los agregados sin respaldo; no se detiene en el primero.
+El desconocimiento explícito se acepta aunque el revisor lo etiquete como respaldado sin cita;
+una contradicción señalada por el revisor sigue impidiendo el envío.
+Si el revisor aporta citas inválidas, se le pide una única corrección sobre el mismo mensaje,
+conservando ambas revisiones. Si no puede corregirlas, Phoenix muestra «Falló la revisión
+de la simulación», sin puntaje; no se atribuye una invención al funcionario.
+
+Las tres métricas actuales son `Calidad de las recomendaciones`, `Diagnóstico guardado`
+y `Datos guardados correctamente`. Los experimentos históricos conservan los nombres
+anteriores: no deben confundirse sus evaluaciones con las del protocolo nuevo. Conviene
+crear un experimento nuevo para ver únicamente las tres métricas actuales; reevaluar un
+experimento anterior con nombres nuevos no borra las anotaciones históricas.
+
+El entregable modifica únicamente `evaluation/education/`. El evaluador detecta y registra
+IDs inválidos, argumentos incompletos y errores de guardado; no corrige ni intercepta las
+llamadas del agente remoto. Los cambios en la herramienta, los prompts internos o la base
+de RIL quedan fuera de este alcance. Una confirmación fallida puede corresponder a una
+escritura parcial: no debe interpretarse como un guardado exitoso del lote completo.
+
+Puede usar otras parejas de archivos con `--simulation RUTA --evaluation RUTA`.
+Los IDs de los casos deben ser únicos y coincidir entre ambos archivos.
+Cada caso puede tener una cantidad distinta de criterios y cualquier proporción de signos
+positivos y negativos, incluso todos del mismo signo. La grilla debe tener al menos un
+criterio. Cada criterio conserva los campos `id` (entero único dentro de su grilla, sin
+necesidad de ser consecutivo), `texto`, `signo` (`+1` o `-1`) y `fuente`.
+
+Se preservan los 126 ítems originales, con sus signos y fuentes. Aunque la introducción del
+documento dice que la falla genérica «respuesta aplicable a cualquier municipio» está en las
+nueve fichas, no aparece en las grillas de `lules` ni `alamos`; no se agregó ni se modificó ningún ítem.
+La revisión del equipo de Educación sigue pendiente según el documento original.
+
 ## Reevaluar sin repetir conversaciones
 
 Detenga o espere a que termine la corrida anterior antes de reevaluar el mismo experimento.
@@ -185,8 +406,10 @@ Para ejecutar solamente el juez sobre las conversaciones guardadas en Phoenix:
 Reemplace el ID por el de su experimento. Se reutilizan sus respuestas y referencias
 originales, sin llamar a RIL ni al simulador. Se actualizan las métricas del experimento
 y se guardan nuevos respaldos en `results/reevaluation-*/evaluations.jsonl`.
+La vista previa conserva el resumen de la evaluación original; una reevaluación se
+consulta en las columnas actualizadas. El historial original no se reemplaza.
 Las conversaciones fallidas siguen sin puntaje; este comando no las vuelve a simular.
-Las métricas v2 tienen nombres distintos de `acierto_nivel` y `puntaje_plan` de la versión
+Las métricas actuales tienen nombres distintos de `acierto_nivel` y `puntaje_plan` de la versión
 anterior: esas métricas históricas no se borran. Una reevaluación no modifica el protocolo
 con el que se generaron las conversaciones antiguas; no compare como equivalentes corridas
 de 11 turnos con corridas que incluyeron la pregunta explícita de madurez.
@@ -206,7 +429,7 @@ a RIL y Phoenix. No depende de que ambos servicios corran en la misma computador
 ```
 
 `PHOENIX_ENDPOINT`, `RIL_API_URL` y las credenciales se pueden suministrar como variables de
-entorno. Las variables ya definidas tienen prioridad sobre `.env`.
+entorno. Las variables ya definidas tienen prioridad sobre el archivo elegido con `--env-file`.
 
 ## Verificación sin red ni credenciales
 
@@ -214,3 +437,37 @@ entorno. Las variables ya definidas tienen prioridad sobre `.env`.
 python3 run.py --validate
 python3 -m unittest discover -s . -p 'test_*.py' -v
 ```
+
+Los archivos `test_*.py` comprueban el circuito con datos ficticios y servicios simulados.
+No intervienen al ejecutar `run.py` ni generan las conversaciones reales que se ven en Phoenix.
+
+## Mapa de archivos
+
+El circuito tiene cuatro archivos Python principales:
+
+| Archivo | Qué hace y cuándo modificarlo |
+| --- | --- |
+| [run.py](run.py) | Lee configuración y casos, conversa con RIL, guarda respaldos y ejecuta los experimentos. Es el punto de entrada. |
+| [evaluation.py](evaluation.py) | Reúne la evaluación: prompts enviados a Gemini, validación de evidencias, puntajes, temas y niveles de madurez, y revisión de los guardados. |
+| [adk_events.py](adk_events.py) | Interpreta eventos ADK: obtiene respuestas públicas y relaciona llamadas a memoria con sus confirmaciones. |
+| [phoenix_reporting.py](phoenix_reporting.py) | Convierte las evaluaciones en las tres métricas, etiquetas y explicaciones que muestra Phoenix. |
+| `instructions/` | Prompts del funcionario simulado, del juez del plan y del juez de memoria. |
+| `cases/` | Fichas de simulación y referencias esperadas de los nueve casos. |
+| `test_*.py` | Pruebas del diálogo, puntajes, evidencias, memoria y conexión con el SDK de Phoenix. |
+
+Dentro de `evaluation.py`, las funciones están agrupadas en tres partes:
+
+1. **Reglas del plan y la madurez:** `resolve_maturity_topic`, `evidence_catalog`,
+   `validate_criteria`, `score_criteria`, `evaluate_plan` y `evaluate_maturity`.
+   Estas funciones calculan y validan sin llamar a servicios externos.
+2. **Revisión de memoria:** `prepare_reviews`, `apply_content_judgments`,
+   `summarize_reviews` y `MemoryReviewService`. Comprueban formato, contenido, ejecución
+   y correcciones posteriores. Para hechos usa el historial previo; para propuestas también
+   puede comprobar lo que el asesor anuncia en ese mismo turno.
+3. **Jueces y coordinación:** `ModelJudge` y `ModelMemoryJudge` solicitan observaciones
+   a Gemini; `EvaluationService` aplica las reglas y respalda el resultado, incluidos errores.
+
+`run.py` conecta estos componentes mediante `Judge()`. Las reglas y los modelos siguen
+pudiendo probarse por separado; no hace falta recorrer varios módulos de evaluación.
+Para cambiar la presentación, edite `phoenix_reporting.py`; para cambiar qué se considera
+correcto o cómo se puntúa, edite `evaluation.py` o los prompts correspondientes.

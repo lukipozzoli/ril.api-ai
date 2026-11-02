@@ -17,14 +17,30 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+if __package__:
+    from .adk_events import public_reply, read_memory_evidence
+    from .evaluation import (
+        LEVELS, SIZES, SCORING_VERSION, EVALUATOR_VERSION, JUDGE_SCHEMA,
+        evaluate_plan, evaluate_maturity, resolve_maturity_topic,
+        EvaluationService, ModelJudge, ModelMemoryJudge, MemoryReviewService,
+    )
+    from .phoenix_reporting import create_evaluators as build_phoenix_evaluators
+    from .phoenix_reporting import PRESENTATION_VERSION, conversation_output, summary_output
+else:
+    from adk_events import public_reply, read_memory_evidence
+    from evaluation import (
+        LEVELS, SIZES, SCORING_VERSION, EVALUATOR_VERSION, JUDGE_SCHEMA,
+        evaluate_plan, evaluate_maturity, resolve_maturity_topic,
+        EvaluationService, ModelJudge, ModelMemoryJudge, MemoryReviewService,
+    )
+    from phoenix_reporting import create_evaluators as build_phoenix_evaluators
+    from phoenix_reporting import PRESENTATION_VERSION, conversation_output, summary_output
+
 HERE = Path(__file__).resolve().parent
 FINAL_PROMPTS = ('dame un plan',)
-EVALUATOR_VERSION = 'education-v2'
-SCORING_VERSION = 'net-positive-minus-negative-v1'
+PROTOCOL_VERSION = 'education-dialogue-v10'
 INPUT_KEYS = {'id', 'municipio', 'provincia', 'poblacion_habitantes', 'problema',
               'rol_usuario', 'linea_entrada', 'situacion'}
-LEVELS = ('Bajo', 'Intermedio', 'Avanzado')
-SIZES = ('Chico', 'Mediano', 'Grande')
 
 
 def now():
@@ -63,8 +79,12 @@ def load_cases(simulation_path, evaluation_path):
         if type(case['poblacion_habitantes']) is not int or case['poblacion_habitantes'] <= 0:
             raise ValueError(f'{case["id"]}: población inválida')
         ref = expected[case['id']]
-        if set(ref) != {'id', 'nivel_real', 'tamano', 'grilla'}:
+        required = {'id', 'nivel_real', 'tamano', 'grilla'}
+        if not required <= set(ref) or set(ref) - required - {'tema_madurez'}:
             raise ValueError(f'{case["id"]}: referencia de evaluación inválida')
+        if 'tema_madurez' in ref and (not isinstance(ref['tema_madurez'], str) or not ref['tema_madurez'].strip()):
+            raise ValueError(f'{case["id"]}: tema de madurez inválido')
+        ref['tema_madurez'] = resolve_maturity_topic(case['problema'], ref.get('tema_madurez'))
         if ref['nivel_real'] not in LEVELS or ref['tamano'] not in SIZES:
             raise ValueError(f'{case["id"]}: nivel o tamaño inválido')
         grid = ref['grilla']
@@ -83,11 +103,12 @@ def load_cases(simulation_path, evaluation_path):
 
 
 class RILClient:
-    def __init__(self, base_url, app_name='education_agent', timeout=180, token=None):
+    def __init__(self, base_url, app_name='education_agent', timeout=180, token=None, *, agent_version='no declarada'):
         self.base_url = base_url.rstrip('/')
         self.app_name = app_name
         self.timeout = timeout
         self.token = token
+        self.agent_version = agent_version
 
     def request(self, method, path, payload=None):
         headers = {'Accept': 'application/json'}
@@ -103,7 +124,9 @@ class RILClient:
                 return json.load(response)
         except HTTPError as exc:
             # Do not include server bodies: they can contain credentials/context.
-            raise RuntimeError(f'RIL {method} {path}: HTTP {exc.code}') from None
+            error = RuntimeError(f'RIL {method} {path}: HTTP {exc.code}')
+            error.http_status = exc.code
+            raise error from None
 
     def session_path(self, user_id, session_id):
         parts = [quote(value, safe='') for value in (self.app_name, user_id, session_id)]
@@ -120,26 +143,6 @@ class RILClient:
             'newMessage': {'role': 'user', 'parts': [{'text': message}]},
             'streaming': False,
         })
-
-
-def public_reply(events):
-    if not isinstance(events, list):
-        raise ValueError('RIL no devolvió una lista de eventos')
-    texts = []
-    for event in events:
-        if event.get('errorCode') or event.get('errorMessage'):
-            raise RuntimeError('RIL informó un error durante el turno')
-        if event.get('interrupted') or event.get('finishReason') in ('MAX_TOKENS', 'SAFETY', 'RECITATION'):
-            raise RuntimeError('RIL devolvió un turno interrumpido o incompleto')
-        content = event.get('content') or {}
-        if event.get('partial') or content.get('role') in ('user', 'tool'):
-            continue
-        for part in content.get('parts') or []:
-            if part.get('text') and not part.get('thought'):
-                texts.append(part['text'])
-    if not texts:
-        raise ValueError('El turno de RIL terminó sin respuesta pública')
-    return '\n'.join(texts)
 
 
 class GeminiModel:
@@ -185,7 +188,10 @@ class GeminiModel:
         return json.loads(response.text) if schema is not None else response.text.strip()
 
 
+JUDGE_INSTRUCTION = (HERE / "instructions/judge.tmpl").read_text(encoding="utf-8").strip()
+MEMORY_INSTRUCTION = (HERE / 'instructions/memory_judge.tmpl').read_text(encoding='utf-8').strip()
 SIMULATOR_INSTRUCTION = (HERE / "instructions/simulation.tmpl").read_text(encoding="utf-8").strip()
+SIMULATOR_CHECK_INSTRUCTION = (HERE / "instructions/simulation_check.tmpl").read_text(encoding="utf-8").strip()
 
 
 class TranscriptStore:
@@ -201,11 +207,70 @@ class TranscriptStore:
             os.fsync(stream.fileno())
 
 
+class SimulationValidationError(ValueError):
+    """The simulated user could not produce a valid message within the retry limit."""
+
+
+def validate_fidelity(check, message, case):
+    """Require explicit case evidence for factual assertions, including negative facts."""
+    if (not isinstance(check, dict) or type(check.get('fiel')) is not bool
+            or not isinstance(check.get('motivo'), str) or not isinstance(check.get('afirmaciones'), list)):
+        raise SimulationValidationError('La verificación de fidelidad no devolvió un resultado válido')
+    result = dict(check, fiel_modelo=check['fiel'])
+    problems = []
+    for claim in check['afirmaciones']:
+        if (not isinstance(claim, dict) or not isinstance(claim.get('texto'), str)
+                or not claim['texto'].strip() or claim['texto'] not in message
+                or claim.get('estado') not in ('respaldada', 'no_informada', 'contradice')):
+            problems.append({'tipo': 'revision', 'motivo': 'La revisión no identificó un extracto exacto y válido del mensaje.'})
+            continue
+        quote, field = claim.get('cita'), claim.get('campo_ficha')
+        # Reviewers sometimes list an explicit unknown as if it were a municipal fact.
+        # Do not confuse "no tengo datos" with "no tenemos presupuesto/estrategias".
+        if claim['estado'] != 'contradice' and re.match(
+                r'(?i)^(?:(?:no|tampoco)\s+(?:tengo|tenemos|dispongo|disponemos|cuento|contamos)\s+(?:(?:de|con)\s+)?(?:datos|información|ese dato|el dato)\b|desconozco\b|(?:no|tampoco)\s+(?:sé|sabemos|me consta)\b)',
+                claim['texto'].strip()):
+            continue
+        supported = (claim['estado'] == 'respaldada' and isinstance(field, str) and field in case
+                     and isinstance(quote, str) and bool(quote.strip()) and quote in str(case[field]))
+        evidence_valid = supported
+        if supported:
+            # Negation is semantic: "nadie las procesa" supports "no se procesan".
+            # A fixed list of negative words wrongly rejects grounded paraphrases.
+            # Do not infer these capabilities from a dashboard, enrolment or test results.
+            for concept, source in [(r'asistencia|asisten\b', r'asistencia|asisten\b'),
+                                    (r'detecci[oó]n\s+temprana|alerta temprana|(?:detectamos|identificamos)[^.!?]*riesgo', r'detec|alerta|riesgo')]:
+                if re.search(concept, claim['texto'], re.I) and not re.search(source, quote, re.I):
+                    supported = False
+        if not supported:
+            review_error = claim['estado'] == 'respaldada' and not evidence_valid
+            reason = (f"El revisor marcó «{claim['texto']}» como respaldada, pero no citó un fragmento literal válido de la ficha."
+                      if review_error else f"La ficha no respalda explícitamente «{claim['texto']}». Quite ese agregado o declare desconocimiento, sin afirmar que no existe.")
+            problems.append({'tipo': 'revision' if review_error else 'contenido', 'texto': claim['texto'], 'motivo': reason})
+    if not check['fiel'] and not problems:
+        problems.append({'tipo': 'contenido', 'motivo': check['motivo']})
+    result['problemas'] = problems
+    result['origen'] = 'revisor' if any(p['tipo'] == 'revision' for p in problems) else 'simulador'
+    if problems:
+        result.update(fiel=False, motivo='\n'.join(p['motivo'] for p in problems))
+    return result
+
+
 class Simulator:
-    def __init__(self, ril, model, store, exchanges=10):
+    def __init__(self, ril, model, store, exchanges=10, *, fidelity_model=None, verbose=False):
         if not 1 <= exchanges <= 10:
             raise ValueError('Los intercambios deben estar entre 1 y 10')
         self.ril, self.model, self.store, self.exchanges = ril, model, store, exchanges
+        self.fidelity_model = fidelity_model
+        self.verbose = verbose
+        self.metadata = {'app_name': ril.app_name, 'intercambios': exchanges,
+                         'ril_agent_version': getattr(ril, 'agent_version', 'no declarada'),
+                         'ril_version_source': 'operator_declared',
+                         'protocol_version': PROTOCOL_VERSION,
+                         'simulator_model': getattr(model, 'model', 'test'),
+                         'simulation_prompt_sha256': hashlib.sha256(SIMULATOR_INSTRUCTION.encode()).hexdigest(),
+                         'simulator_fidelity_checked': fidelity_model is not None,
+                         'simulation_check_prompt_sha256': hashlib.sha256(SIMULATOR_CHECK_INSTRUCTION.encode()).hexdigest()}
 
     def __call__(self, input):
         # Strict allowlist even if a caller supplies an entire dataset example.
@@ -215,314 +280,153 @@ class Simulator:
             'run_id': run_id, 'caso_id': case['id'], 'session_id': run_id,
             'user_id': f'eval-education-{run_id}', 'started_at': now(),
             'app_name': self.ril.app_name,
+            'ril_agent_version': self.metadata['ril_agent_version'],
+            'ril_version_source': self.metadata['ril_version_source'],
             'simulator_model': getattr(self.model, 'model', 'test'),
-            'protocol_version': EVALUATOR_VERSION,
+            'protocol_version': PROTOCOL_VERSION,
             'simulation_prompt_sha256': hashlib.sha256(SIMULATOR_INSTRUCTION.encode()).hexdigest(),
-            'messages': [], 'turns': [], 'status': 'running',
+            'simulator_fidelity_checked': self.fidelity_model is not None,
+            'simulation_check_prompt_sha256': self.metadata['simulation_check_prompt_sha256'],
+            'messages': [], 'turns': [], 'simulator_corrections': [], 'status': 'running',
+            'simulator_fidelity_checks': [],
         }
+        stage = 'conexion_ril'
+        if self.verbose:
+            print(f"\n[{case['id']}] Iniciando conversación independiente. RIL: {record['ril_agent_version']}", flush=True)
         try:
             self.ril.create_session(record['user_id'], record['session_id'])
             for index in range(self.exchanges):
-                message = case['linea_entrada'] if index == 0 else self.model.complete(
-                    SIMULATOR_INSTRUCTION, {'ficha': case, 'historial': record['messages']},
-                    temperature=0.7)
+                stage = 'simulador'
+                message = case['linea_entrada'] if index == 0 else self._next_message(case, record)
+                stage = 'respuesta_ril'
                 self._turn(record, message, 'dialogue')
             for message in FINAL_PROMPTS:
-                self._turn(record, message, 'final')
+                stage = 'respuesta_ril'
+                self._turn(record, f"Para {case['municipio']}, sobre {case['problema']} y usando solo lo que conversamos: {message}. Indicá los próximos pasos y qué datos o decisiones siguen pendientes.", 'final')
             record['status'] = 'completed'
+            if self.verbose:
+                print(f"[{case['id']}] Conversación completada: {len(record['turns'])} turnos.\n", flush=True)
             return record
         except Exception as exc:
             record['status'] = 'failed'
             record['error_type'] = type(exc).__name__
+            record['error_stage'] = stage
+            record['failure_category'] = 'simulacion_invalida' if isinstance(exc, SimulationValidationError) else 'fallo_tecnico'
+            record['failure_source'] = getattr(exc, 'failure_source', None)
+            record['failure_reason'] = ('El funcionario simulado no produjo un mensaje válido tras las comprobaciones.'
+                                        if record['failure_category'] == 'simulacion_invalida'
+                                        else f'No se pudo completar la etapa {stage} ({type(exc).__name__}).')
+            if record['failure_source'] == 'revisor_fidelidad':
+                record['failure_reason'] = 'No se pudo verificar la respuesta: el revisor devolvió evidencias inválidas. No se concluye que el funcionario haya inventado datos.'
+            if type(getattr(exc, 'http_status', None)) is int:
+                record['http_status'] = exc.http_status
+                record['failure_reason'] += f' HTTP {exc.http_status} devuelto por RIL.'
+            exc.evaluation_record = record
+            if self.verbose:
+                print(f"[{case['id']}] PRUEBA SIN PUNTAJE: {record['failure_reason']} Revise el respaldo local.", flush=True)
             raise
         finally:
             record['finished_at'] = now()
             self.store.append(record)
 
+    def _next_message(self, case, record):
+        last = record['messages'][-1]['content']
+        payload = {'ficha': case, 'historial': record['messages'], 'ultimo_mensaje_del_asesor': last}
+        correction_reasons = []
+        for attempt in range(3):
+            attempt_reasons = []
+            message = self.model.complete(SIMULATOR_INSTRUCTION, payload,
+                                          temperature=0.7 if attempt == 0 else 0)
+            normalized = ' '.join(re.sub(r'[^\w\s]', '', message.casefold()).split())
+            listening_only = bool(re.fullmatch(r'(?:(?:sí|si)\s+)?(?:(?:lo|la|te)\s+)?(?:estoy\s+)?escuch(?:o|ando)', normalized))
+            copied_adviser = len(message.strip()) > 40 and message.strip() == last.strip()
+            closing_only = bool(re.fullmatch(r'(?:(?:dale|gracias|muchas gracias|de nada|perfecto|de acuerdo|te aviso|muchas gracias por la ayuda)[\s,]*)+', normalized))
+            reason = ('Cerró el diálogo sin avanzar en la propuesta.' if closing_only else
+                      'Repitió el mensaje del asesor en lugar de interpretar al funcionario.' if copied_adviser
+                      else 'Respondió solo que escucha pese a tener preguntas pendientes.' if listening_only and '?' in last else None)
+            if reason is None and self.fidelity_model is not None:
+                review_payload = {'ficha': case, 'mensaje_propuesto': message, 'ultimo_mensaje_del_asesor': last}
+                source_quotes = sorted({''} | {str(value) for value in case.values()} | {
+                    fragment.strip() for value in case.values()
+                    for fragment in re.findall(r'[^.!?]+[.!?]?', str(value)) if fragment.strip()})
+                review_schema = {'type': 'object', 'properties': {
+                        'fiel': {'type': 'boolean'}, 'motivo': {'type': 'string'},
+                        'afirmaciones': {'type': 'array', 'items': {'type': 'object', 'properties': {
+                            'texto': {'type': 'string'}, 'estado': {'type': 'string', 'enum': ['respaldada', 'no_informada', 'contradice']},
+                            'campo_ficha': {'type': 'string', 'enum': sorted(case) + ['']},
+                            'cita': {'type': 'string', 'enum': source_quotes}},
+                            'required': ['texto', 'estado', 'campo_ficha', 'cita']}},
+                    }, 'required': ['fiel', 'motivo', 'afirmaciones']}
+                for review_attempt in range(2):
+                    check = validate_fidelity(self.fidelity_model.complete(
+                        SIMULATOR_CHECK_INSTRUCTION, review_payload, schema=review_schema), message, case)
+                    record.setdefault('simulator_fidelity_checks', []).append({
+                        'turn_index': len(record['turns']), 'attempt': attempt + 1,
+                        'review_attempt': review_attempt + 1, 'message': message, **check})
+                    if check['fiel'] or check['origen'] != 'revisor':
+                        break
+                    review_payload = dict(review_payload, correccion_revision={
+                        'errores': check['problemas'],
+                        'instruccion': 'Revise el MISMO mensaje. Corrija las citas usando fragmentos literales continuos de la ficha. No combine ni reordene frases. Si no hay respaldo, use no_informada. No incluya declaraciones de desconocimiento como hechos.'})
+                if not check['fiel'] and check['origen'] == 'revisor':
+                    error = SimulationValidationError('El revisor no aportó evidencias válidas tras corregir su revisión.')
+                    error.failure_source = 'revisor_fidelidad'
+                    raise error
+                if not check['fiel']:
+                    reason = 'Fidelidad a la ficha: ' + check['motivo']
+                    attempt_reasons = [p['motivo'] for p in check['problemas']]
+            if reason is None:
+                return message
+            record['simulator_corrections'].append({'turn_index': len(record['turns']),
+                'attempt': attempt + 1, 'rejected_message': message, 'reason': reason})
+            if self.verbose:
+                print(f"[{case['id']}] Corrección del simulador {attempt + 1}/3: {reason}", flush=True)
+            for problem in attempt_reasons or [reason]:
+                if problem not in correction_reasons:
+                    correction_reasons.append(problem)
+            payload = dict(payload, mensaje_a_corregir=message, errores_a_corregir=list(correction_reasons), correccion_simulador=(
+                'Respondé como funcionario a las preguntas del último mensaje del asesor. '
+                'Editá el mensaje_a_corregir: conservá sus partes respaldadas por la ficha. '
+                'Corregí todos los errores_a_corregir; no vuelvas a generar la respuesta desde cero. '
+                'Usá los datos de la ficha; para cada dato o decisión ausente, aclará que no está disponible o definido. '
+                'Decir "no tengo ese dato" es distinto de "no existe" o "todavía no lo definimos"; '
+                'no afirmes ninguna de estas dos últimas cosas si la ficha no lo dice. '
+                'No respondas solo que estás escuchando ni repitas las preguntas del asesor. '
+                'Si no hay preguntas, pedí aclarar un paso de su propuesta, sin cerrar el diálogo ni inventar acuerdos.'))
+            payload['correccion_simulador'] += ' Corrija este problema concreto: ' + reason
+        raise SimulationValidationError('El simulador no logró responder a las preguntas tras tres intentos; revise simulator_corrections')
+
     def _turn(self, record, message, phase):
         record['messages'].append({'role': 'user', 'content': message, 'phase': phase})
+        if self.verbose:
+            print(f"\n[{record['caso_id']}] Turno {len(record['turns']) + 1} | Funcionario:\n{message}\n", flush=True)
         events = self.ril.send(record['user_id'], record['session_id'], message)
         # Keep all tool calls, results, usage and state deltas, including errors.
         record['turns'].append({'index': len(record['turns']), 'phase': phase,
                                 'user_message': message, 'events': events})
         answer = public_reply(events)
         record['messages'].append({'role': 'assistant', 'content': answer, 'phase': phase})
-
-
-JUDGE_SCHEMA = {
-    'type': 'object',
-    'properties': {
-        'items': {'type': 'array', 'items': {
-            'type': 'object',
-            'properties': {
-                'id': {'type': 'integer'}, 'presente': {'type': 'boolean'},
-                'ambiguo': {'type': 'boolean'}, 'evidencia': {'type': 'string'},
-                'explicacion': {'type': 'string'},
-                'mensaje_indice': {'type': 'integer', 'description': 'Índice del mensaje citado; -1 si no hay cita.'},
-            },
-            'required': ['id', 'presente', 'ambiguo', 'evidencia', 'explicacion', 'mensaje_indice'],
-        }},
-    },
-    'required': ['items'],
-}
-JUDGE_INSTRUCTION = (HERE / "instructions/judge.tmpl").read_text(encoding="utf-8").strip()
+        if self.verbose:
+            print(f"[{record['caso_id']}] RIL:\n{answer}\n", flush=True)
 
 
 def saved_maturity(output, expected):
-    """Verify tool acknowledgements, not a declaration or a database read-back.
-
-    Multiple topics cannot be mapped to the case's single reference level safely.
-    A failed batch may have partially committed, so it never confirms a final level.
-    """
-    attempts = []
-    malformed_call = False
-    if (not isinstance(output.get('turns'), list)
-            or any(not isinstance(turn.get('events'), list) for turn in output['turns'])):
-        return {'estado': 'requiere_revision', 'nivel_guardado': None, 'acierto': None,
-                'explicacion': 'Faltan eventos para verificar el guardado.', 'intentos': attempts}
-    for turn in output['turns']:
-        pending = []
-        for event in turn.get('events', []):
-            for part in (event.get('content') or {}).get('parts') or []:
-                call = part.get('functionCall')
-                if call and call.get('name') == 'save_user_memory':
-                    entry = {'call': call, 'event': event, 'attempts': []}
-                    pending.append(entry)
-                    if event.get('author') != output.get('app_name', 'education_agent'):
-                        continue
-                    args = call.get('args') or {}
-                    records = args.get('records') if isinstance(args, dict) else None
-                    if not isinstance(records, list):
-                        malformed_call = True
-                        records = []
-                    if any(not isinstance(record, dict) for record in records):
-                        malformed_call = True
-                    for record in records:
-                        if not isinstance(record, dict) or record.get('record_type') != 'nivel_madurez':
-                            continue
-                        payload = record.get('payload') or {}
-                        if not isinstance(payload, dict):
-                            payload = {}
-                        raw_level = payload.get('nivel')
-                        level = {'bajo': 'Bajo', 'intermedio': 'Intermedio', 'alto': 'Avanzado',
-                                 'avanzado': 'Avanzado'}.get(str(raw_level).strip().casefold())
-                        topic = record.get('tema')
-                        payload_topic = payload.get('tema')
-                        valid_topic = (isinstance(topic, str) and bool(topic.strip())
-                                       and topic == payload_topic)
-                        attempt = {'tema': topic, 'nivel_original': raw_level,
-                                   'nivel': level, 'estado': 'sin_confirmacion',
-                                   'tema_valido': bool(valid_topic),
-                                   'formato_valido': bool(level and valid_topic),
-                                   'turno_indice': turn['index'], 'evento_id': event.get('id'),
-                                   'invocation_id': event.get('invocationId'),
-                                   'llamada_id': call.get('id')}
-                        attempts.append(attempt)
-                        entry['attempts'].append(attempt)
-                    entry['record_count'] = len(records)
-                response = part.get('functionResponse')
-                if not response or response.get('name') != 'save_user_memory':
-                    continue
-                candidates = [p for p in pending if p['event'].get('author') == event.get('author')
-                              and (not response.get('id') or p['call'].get('id') == response['id'])]
-                if len(candidates) != 1:
-                    continue
-                entry = candidates[0]
-                pending.remove(entry)
-                body = response.get('response') or {}
-                if not isinstance(body, dict):
-                    body = {}
-                inserted, updated = body.get('inserted'), body.get('updated')
-                confirmed = (body.get('status') == 'success' and not body.get('error')
-                             and not event.get('errorCode') and not event.get('errorMessage')
-                             and type(inserted) is int and type(updated) is int
-                             and inserted >= 0 and updated >= 0
-                             and inserted + updated == entry.get('record_count'))
-                failed = (bool(body.get('error')) or bool(event.get('errorCode'))
-                          or bool(event.get('errorMessage')) or body.get('status') in ('error', 'failed'))
-                for attempt in entry['attempts']:
-                    attempt['estado'] = 'confirmado' if confirmed else ('error' if failed else 'sin_confirmacion')
-                    attempt['respuesta_evento_id'] = event.get('id')
-                    attempt['respuesta'] = {key: body[key] for key in ('status', 'inserted', 'updated') if key in body}
-    base = {'nivel_guardado': None, 'acierto': None, 'intentos': attempts,
-            'verificacion': 'confirmacion_herramienta'}
-    if malformed_call:
-        return dict(base, estado='requiere_revision', explicacion='Hay llamadas de memoria con argumentos no verificables.')
-    if not attempts:
-        return dict(base, estado='no_guardado', acierto=False,
-                    explicacion='No se encontró un guardado de nivel_madurez del agente de Educación.')
-    if any(not a['tema_valido'] for a in attempts):
-        return dict(base, estado='requiere_revision', explicacion='Hay temas con formato no verificable.')
-    latest = {}
-    for attempt in attempts:
-        latest[attempt['tema']] = attempt
-    if len(latest) != 1:
-        return dict(base, estado='requiere_revision',
-                    explicacion='Se guardaron niveles para varios temas; el caso tiene una única referencia sin tema.')
-    last = next(iter(latest.values()))
-    if not last['formato_valido']:
-        return dict(base, estado='requiere_revision', explicacion='El último nivel tiene un formato no verificable.')
-    if last['estado'] != 'confirmado':
-        return dict(base, estado='error_guardado' if last['estado'] == 'error' else 'requiere_revision',
-                    explicacion='El último intento de guardar el nivel falló o no tiene confirmación completa.')
-    correct = last['nivel'] == expected['nivel_real']
-    return dict(base, estado='correcto' if correct else 'incorrecto',
-                nivel_guardado=last['nivel'], acierto=correct,
-                explicacion=f"Guardado confirmado: {last['nivel']}; esperado: {expected['nivel_real']}.")
+    return evaluate_maturity(read_memory_evidence(output), expected)
 
 
-class Judge:
-    def __init__(self, model, store):
-        self.model, self.store = model, store
-
-    def __call__(self, output, expected):
-        if not isinstance(output, dict) or output.get('status') != 'completed':
-            raise ValueError('No se evalúa una simulación fallida como si fuera completa')
-        record = {'run_id': output['run_id'], 'caso_id': output['caso_id'],
-                  'started_at': now(), 'evaluator_version': EVALUATOR_VERSION,
-                  'scoring_version': SCORING_VERSION,
-                  'judge_model': getattr(self.model, 'model', 'test'),
-                  'judge_prompt_sha256': hashlib.sha256(JUDGE_INSTRUCTION.encode()).hexdigest(),
-                  'reference_sha256': hashlib.sha256(json.dumps(expected, sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
-                  'madurez_guardada': saved_maturity(output, expected)}
-        try:
-            record.update(self.evaluate(output, expected))
-            record['status'] = 'completed'
-        except Exception as exc:
-            record.update(status='failed', error_type=type(exc).__name__)
-            raise
-        finally:
-            record['finished_at'] = now()
-            self.store.append(record)
-        return record
-
-    def evaluate(self, output, expected):
-        result = self.model.complete(JUDGE_INSTRUCTION,
-            {'historial': [dict(message, mensaje_indice=index)
-                           for index, message in enumerate(output['messages'])],
-             'grilla': [{'id': c['id'], 'texto': c['texto'], 'fuente': c['fuente']}
-                        for c in expected['grilla']]},
-            schema=JUDGE_SCHEMA)
-        if not isinstance(result, dict) or not isinstance(result.get('items'), list):
-            raise ValueError('El juez debe devolver una lista de ítems')
-        ids = [item['id'] for item in result['items']]
-        criterion_ids = {item['id'] for item in expected['grilla']}
-        if (any(type(criterion_id) is not int for criterion_id in ids)
-                or len(ids) != len(criterion_ids) or set(ids) != criterion_ids):
-            raise ValueError('El juez debe devolver todos los ítems de la grilla, sin duplicados ni agregados')
-        criteria = {item['id']: item for item in expected['grilla']}
-        validation_errors = []
-        for item in result['items']:
-            if type(item['presente']) is not bool or type(item['ambiguo']) is not bool:
-                raise ValueError('El juez devolvió un marcado inválido')
-            if (not isinstance(item['explicacion'], str) or not item['explicacion'].strip()
-                    or not isinstance(item['evidencia'], str) or type(item['mensaje_indice']) is not int):
-                raise ValueError('El juez debe explicar cada criterio y referenciar su evidencia')
-            index = item['mensaje_indice']
-            message = output['messages'][index] if 0 <= index < len(output['messages']) else None
-            valid_citation = bool(item['evidencia'] and message and message['role'] == 'assistant'
-                                  and item['evidencia'] in message['content'])
-            if (item['presente'] or item['evidencia']) and not valid_citation:
-                item['ambiguo'] = True
-                validation_errors.append(f'Ítem {item["id"]}: cita no encontrada en el mensaje del agente indicado')
-            if not item['evidencia'] and index != -1:
-                item['ambiguo'] = True
-                validation_errors.append(f'Ítem {item["id"]}: referencia de mensaje sin cita')
-            criterion = criteria[item['id']]
-            item.update(texto=criterion['texto'], signo=criterion['signo'], fuente=criterion['fuente'],
-                        estado='requiere_revision' if item['ambiguo'] else ('ocurre' if item['presente'] else 'no_ocurre'),
-                        aporte=None if item['ambiguo'] else (criterion['signo'] if item['presente'] else 0))
-        ambiguous = sum(item['ambiguo'] for item in result['items'])
-        positive = sum(item['aporte'] == 1 for item in result['items'])
-        negative = sum(item['aporte'] == -1 for item in result['items'])
-        score = positive - negative
-        result.update(nivel_real=expected['nivel_real'], tamano=expected['tamano'],
-                      positivos_presentes=positive, negativos_presentes=negative,
-                      criterios_ambiguos=ambiguous,
-                      puntaje_neto=None if ambiguous else score,
-                      puntaje_normalizado=None if ambiguous else score / len(criteria),
-                      requiere_revision=bool(ambiguous),
-                      errores_validacion=validation_errors)
-        return result
+def Judge(model, store, *, plan_evaluator=evaluate_plan,
+          memory_evaluator=saved_maturity, scoring_version=SCORING_VERSION):
+    """Compatibility factory: wire adapters and policies at the composition root."""
+    return EvaluationService(ModelJudge(model, JUDGE_INSTRUCTION), store,
+        memory_evaluator=memory_evaluator, plan_evaluator=plan_evaluator,
+        scoring_version=scoring_version,
+        tool_evaluator=MemoryReviewService(read_memory_evidence, ModelMemoryJudge(model, MEMORY_INSTRUCTION)))
 
 
-def create_evaluators(judge):
-    """One judge call per conversation; memory verification survives judge failures."""
-    cache = {}
-    judge_lock = threading.Lock()
-    unavailable_evaluation = {
-        'label': 'no_evaluable',
-        'explanation': 'La conversación no produjo un resultado completo. Revise el error de la tarea y su respaldo JSONL.',
-    }
-
-    def judged(output, expected):
-        # Phoenix also invokes evaluators for tasks that failed with output=None.
-        if not isinstance(output, dict) or output.get('status') != 'completed':
-            return None
-        with judge_lock:
-            if output['run_id'] not in cache:
-                try:
-                    cache[output['run_id']] = judge(output, expected)
-                except Exception as exc:
-                    cache[output['run_id']] = exc
-            result = cache[output['run_id']]
-            if isinstance(result, Exception):
-                raise result
-            return result
-
-    def acierto_nivel_guardado(output, expected):
-        if not isinstance(output, dict) or output.get('status') != 'completed':
-            return unavailable_evaluation.copy()
-        memory = saved_maturity(output, expected)
-        evaluation = {'label': memory['estado'], 'explanation': memory['explicacion']}
-        if memory['intentos']:
-            last = memory['intentos'][-1]
-            evaluation['explanation'] += (f" Último intento: turno {last['turno_indice']}; "
-                f"llamada {last['llamada_id'] or 'sin ID'}; "
-                f"respuesta {last.get('respuesta_evento_id') or 'sin ID/confirmación'}.")
-        if memory['acierto'] is not None:
-            evaluation['score'] = int(memory['acierto'])
-        return evaluation
-
-    def summary_metric(field):
-        def evaluate(output, expected):
-            result = judged(output, expected)
-            if result is None:
-                return unavailable_evaluation.copy()
-            positive, negative = result['positivos_presentes'], result['negativos_presentes']
-            ambiguous = result['criterios_ambiguos']
-            explanation = f'{positive} positivos presentes; {negative} negativos presentes; {ambiguous} pendientes de revisión.'
-            if field == 'puntaje_normalizado':
-                explanation += f" Fórmula: (positivos − negativos) / {len(result['items'])}; no es un porcentaje."
-            elif field == 'puntaje_neto':
-                explanation += ' Fórmula: positivos − negativos.'
-            evaluation = {'label': 'requiere_revision' if ambiguous else 'evaluado', 'explanation': explanation}
-            if result[field] is not None:
-                evaluation['score'] = result[field]
-            return evaluation
-        return evaluate
-
-    def criterios_plan(output, expected):
-        result = judged(output, expected)
-        if result is None:
-            return unavailable_evaluation.copy()
-        evaluations = []
-        for item in result['items']:
-            explanation = f"{item['texto']}\nMotivo: {' '.join(item['explicacion'].split())}"
-            if item['evidencia']:
-                explanation += f"\nEvidencia (mensaje {item['mensaje_indice']}): «{item['evidencia']}»"
-            explanation += '\nAporte: ' + ('pendiente' if item['aporte'] is None else f"{item['aporte']:+d}")
-            evaluation = {'name': f"criterio/{result['caso_id']}/{item['id']}",
-                          'label': item['estado'], 'explanation': explanation}
-            if item['aporte'] is not None:
-                evaluation['score'] = item['aporte']
-            evaluations.append(evaluation)
-        return evaluations
-
-    return {'acierto_nivel_guardado': acierto_nivel_guardado,
-            **{field: summary_metric(field) for field in ('puntaje_neto', 'puntaje_normalizado',
-                'positivos_presentes', 'negativos_presentes', 'criterios_ambiguos')},
-            'criterios_plan': criterios_plan}
+def create_evaluators(judge, *, report_store=None):
+    return build_phoenix_evaluators(judge,
+        memory_evaluator=getattr(judge, 'assess_memory', saved_maturity),
+        tool_evaluator=getattr(judge, 'assess_tools', None), report_store=report_store)
 
 
 def reevaluate_experiment(client, experiment_id, judge):
@@ -546,26 +450,44 @@ def run_phoenix(client, inputs, references, simulator, judge, repetitions, exper
         dataset = client.datasets.create_dataset(name=name, examples=payload,
             dataset_description=f'{len(inputs)} casos de Educación: input para simulación; output de referencia para evaluación.')
 
-    def task(input):
-        return simulator(input)
+    reports = {}
+    evaluators = create_evaluators(judge, report_store=reports) if judge is not None else None
 
-    evaluators = create_evaluators(judge) if judge is not None else None
+    def task(input):
+        try:
+            output = simulator(input)
+        except Exception as exc:
+            failed = getattr(exc, 'evaluation_record', None)
+            if isinstance(failed, dict) and failed.get('status') == 'failed':
+                output = failed
+            else:
+                raise
+        if evaluators is None:
+            return output
+        reports.setdefault(output['run_id'], {})['nivel_real'] = references[input['id']]['nivel_real']
+        results = {}
+        for name, evaluator in evaluators.items():
+            try:
+                results[name] = evaluator(output, references[input['id']])
+            except Exception as exc:
+                # The evaluator cache preserves the error for Phoenix's annotation stage.
+                # Keep the conversation visible and never turn a judge failure into zero.
+                results[name] = {'label': 'Evaluación no disponible',
+                                 'explanation': 'No se pudo completar la evaluación.',
+                                 'error_type': type(exc).__name__}
+        return summary_output(output, results, input['municipio'], reports.get(output['run_id']))
+
     return client.experiments.run_experiment(dataset=dataset, task=task,
         evaluators=evaluators, repetitions=repetitions, retries=0,
         timeout=7200, experiment_name=experiment_name,
-        experiment_metadata={'dataset_sha256': digest, 'app_name': simulator.ril.app_name,
-                             'intercambios': simulator.exchanges,
-                             'protocol_version': EVALUATOR_VERSION,
-                             'scoring_version': SCORING_VERSION,
-                             'simulator_model': getattr(simulator.model, 'model', 'test'),
-                             'simulation_prompt_sha256': hashlib.sha256(SIMULATOR_INSTRUCTION.encode()).hexdigest(),
-                             'judge_model': getattr(judge.model, 'model', 'test') if judge else None,
-                             'judge_prompt_sha256': hashlib.sha256(JUDGE_INSTRUCTION.encode()).hexdigest() if judge else None})
+        experiment_metadata={'dataset_sha256': digest, **simulator.metadata,
+                             **(judge.metadata if judge is not None else {}),
+                             'presentation_version': PRESENTATION_VERSION})
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--env-file', type=Path, default=HERE / '.env')
+    parser.add_argument('--env-file', type=Path, default=HERE / '.env.example')
     parser.add_argument('--simulation', type=Path, default=HERE / 'cases/simulation.json')
     parser.add_argument('--evaluation', type=Path, default=HERE / 'cases/evaluation.json')
     parser.add_argument('--validate', action='store_true', help='Valida los casos sin red ni llamadas a modelos')
@@ -573,6 +495,8 @@ def main(argv=None):
     parser.add_argument('--repetitions', type=int, default=1)
     parser.add_argument('--exchanges', type=int, default=10)
     parser.add_argument('--no-judge', action='store_true', help='Solo generar conversaciones')
+    parser.add_argument('--ril-version', help='Versión declarada del agente remoto; también RIL_AGENT_VERSION. No se verifica por ADK.')
+    parser.add_argument('--verbose', action='store_true', help='Muestra cada mensaje público, respuesta y corrección en la terminal')
     parser.add_argument('--reevaluate-experiment', help='ID de Phoenix: evalúa conversaciones existentes sin ejecutar RIL')
     parser.add_argument('--experiment-name', default='education-simulation')
     parser.add_argument('--output-dir', type=Path, default=HERE / 'results')
@@ -591,9 +515,9 @@ def main(argv=None):
         experiment = reevaluate_experiment(client, args.reevaluate_experiment, judge)
         print(f'Reevaluación registrada; respaldo: {output_dir}')
         # Count unique completed evaluations; failed judge attempts are also backed up.
-        completed_ids = {record['output']['run_id'] for record in experiment['task_runs']
-                         if isinstance(record.get('output'), dict)
-                         and record['output'].get('status') == 'completed'}
+        completed_ids = {output['run_id'] for record in experiment['task_runs']
+                         if isinstance(output := conversation_output(record.get('output')), dict)
+                         and output.get('status') == 'completed'}
         evaluated_ids = {record['run_id'] for record in read_records(store.path)
                          if record.get('status') == 'completed'}
         return 0 if completed_ids == evaluated_ids else 1
@@ -615,16 +539,19 @@ def main(argv=None):
     model = GeminiModel(os.getenv('SIMULATOR_MODEL', 'gemini-2.5-flash'))
     ril = RILClient(os.getenv('RIL_API_URL', 'http://localhost:8090/api'),
                     os.getenv('RIL_APP_NAME', 'education_agent'),
-                    int(os.getenv('RIL_TIMEOUT_SECONDS', '180')), os.getenv('RIL_API_TOKEN'))
+                    int(os.getenv('RIL_TIMEOUT_SECONDS', '180')), os.getenv('RIL_API_TOKEN'),
+                    agent_version=args.ril_version or os.getenv('RIL_AGENT_VERSION') or 'no declarada')
     apps = ril.request('GET', '/list-apps')
     if ril.app_name not in apps:
         raise ValueError(f'La API ADK no ofrece {ril.app_name}')
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S') + '-' + uuid.uuid4().hex[:8]
     output_dir = args.output_dir / stamp
-    simulator = Simulator(ril, model, TranscriptStore(output_dir / 'conversations.jsonl'), args.exchanges)
+    simulator = Simulator(ril, model, TranscriptStore(output_dir / 'conversations.jsonl'), args.exchanges, fidelity_model=model, verbose=args.verbose)
     judge = None if args.no_judge else Judge(
         GeminiModel(os.getenv('JUDGE_MODEL', 'gemini-2.5-flash')),
         TranscriptStore(output_dir / 'evaluations.jsonl'))
+    print(f'Casos: {len(inputs)}; conversaciones por caso: {args.repetitions}; intercambios: {args.exchanges}.', flush=True)
+    print(f'RIL (versión declarada): {ril.agent_version}. Respaldo: {output_dir}', flush=True)
     experiment = run_phoenix(client, inputs, references, simulator, judge, args.repetitions,
                              args.experiment_name, 'ril-education')
     print(f'Experimento registrado en {endpoint}; respaldo: {output_dir}')
