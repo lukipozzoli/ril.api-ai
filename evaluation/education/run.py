@@ -20,7 +20,9 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 if __package__:
-    from .adk_events import public_reply, read_memory_evidence
+    from .adk_events import public_reply, read_memory_evidence, usage_events
+    from .execution_metrics import (measured_execution, current_metrics, call_model, record_model_attempt,
+                                    ril_request, normalize_usage)
     from .evaluation import (
         LEVELS, SIZES, SCORING_VERSION, EVALUATOR_VERSION, JUDGE_SCHEMA,
         evaluate_plan, evaluate_maturity, resolve_maturity_topic,
@@ -29,7 +31,9 @@ if __package__:
     from .phoenix_reporting import create_evaluators as build_phoenix_evaluators
     from .phoenix_reporting import PRESENTATION_VERSION, conversation_output, summary_output, write_run_report
 else:
-    from adk_events import public_reply, read_memory_evidence
+    from adk_events import public_reply, read_memory_evidence, usage_events
+    from execution_metrics import (measured_execution, current_metrics, call_model, record_model_attempt,
+                                   ril_request, normalize_usage)
     from evaluation import (
         LEVELS, SIZES, SCORING_VERSION, EVALUATOR_VERSION, JUDGE_SCHEMA,
         evaluate_plan, evaluate_maturity, resolve_maturity_topic,
@@ -183,11 +187,16 @@ class GeminiModel:
                     contents=json.dumps(payload, ensure_ascii=False),
                     config=self.types.GenerateContentConfig(**config),
                 )
+                record_model_attempt(getattr(response, 'usage_metadata', None))
                 break
-            except (httpx.TransportError, ConnectionError, TimeoutError):
+            except (httpx.TransportError, ConnectionError, TimeoutError) as exc:
+                record_model_attempt(error_type=type(exc).__name__)
                 if attempt == 2:
                     raise
                 time.sleep(2 ** attempt)
+            except Exception as exc:
+                record_model_attempt(error_type=type(exc).__name__)
+                raise
         if not response.text or not response.text.strip():
             raise ValueError('El modelo no devolvió texto')
         return json.loads(response.text) if schema is not None else response.text.strip()
@@ -329,6 +338,7 @@ class Simulator:
                          'simulation_check_version': FIDELITY_VERSION,
                          'simulation_check_prompt_sha256': hashlib.sha256(SIMULATOR_CHECK_INSTRUCTION.encode()).hexdigest()}
 
+    @measured_execution('live')
     def __call__(self, input):
         # Strict allowlist even if a caller supplies an entire dataset example.
         case = {key: input[key] for key in INPUT_KEYS}
@@ -348,6 +358,7 @@ class Simulator:
             'messages': [], 'turns': [], 'simulator_corrections': [], 'status': 'running',
             'simulator_fidelity_checks': [],
         }
+        current_metrics().run_id, current_metrics().case_id = run_id, case['id']
         stage = 'conexion_ril'
         if self.verbose:
             print(f"\n[{case['id']}] Iniciando conversación independiente. RIL: {record['ril_agent_version']}", flush=True)
@@ -385,6 +396,7 @@ class Simulator:
             raise
         finally:
             record['finished_at'] = now()
+            record['execution_metrics'] = current_metrics().snapshot()
             self.store.append(record)
 
     def _review_fidelity(self, case, record, message, last, attempt):
@@ -393,7 +405,7 @@ class Simulator:
                           'evidencias_ficha': catalog, 'extractos_permitidos': fidelity_message_fragments(message)}
         schema = fidelity_schema(message, catalog)
         for review_attempt in range(2):
-            response = self.fidelity_model.complete(SIMULATOR_CHECK_INSTRUCTION, review_payload, schema=schema)
+            response = call_model('verifier', self.fidelity_model, SIMULATOR_CHECK_INSTRUCTION, review_payload, schema=schema)
             try:
                 check = validate_fidelity(response, message, case)
             except SimulationValidationError as exc:
@@ -416,8 +428,8 @@ class Simulator:
         correction_reasons = []
         for attempt in range(3):
             attempt_reasons = []
-            message = self.model.complete(SIMULATOR_INSTRUCTION, payload,
-                                          temperature=0.7 if attempt == 0 else 0)
+            message = call_model('simulator', self.model, SIMULATOR_INSTRUCTION, payload,
+                                 temperature=0.7 if attempt == 0 else 0)
             normalized = ' '.join(re.sub(r'[^\w\s]', '', message.casefold()).split())
             listening_only = bool(re.fullmatch(r'(?:(?:sí|si)\s+)?(?:(?:lo|la|te)\s+)?(?:estoy\s+)?escuch(?:o|ando)', normalized))
             copied_adviser = len(message.strip()) > 40 and message.strip() == last.strip()
@@ -462,10 +474,24 @@ class Simulator:
         record['messages'].append({'role': 'user', 'content': message, 'phase': phase})
         if self.verbose:
             print(f"\n[{record['caso_id']}] Turno {len(record['turns']) + 1} | Funcionario:\n{message}\n", flush=True)
-        events = self.ril.send(record['user_id'], record['session_id'], message)
+        with ril_request() as measured:
+            events = self.ril.send(record['user_id'], record['session_id'], message)
+            reported = usage_events(events)
+            models = {event['model'] for event in reported if isinstance(event.get('model'), str) and event['model']}
+            measured['reported_models'] = sorted(models)
+            measured['model'] = (next(iter(models)) if len(models) == 1 and all(
+                isinstance(event.get('model'), str) and event['model'] in models for event in reported)
+                                 else 'RIL / modelo no informado o mixto')
+            for event in reported:
+                usage = normalize_usage(event['usage'])
+                if usage is not None and (event['partial'] or not event['identified']):
+                    usage['complete'] = False
+                measured['attempts'].append({'usage': usage, 'event_id': event['event_id'],
+                                             'partial': event['partial'], 'model': event.get('model')})
         # Keep all tool calls, results, usage and state deltas, including errors.
         record['turns'].append({'index': len(record['turns']), 'phase': phase,
-                                'user_message': message, 'events': events})
+                                'user_message': message, 'events': events,
+                                'duration_seconds': measured['seconds'], 'usage_records': deepcopy(measured['attempts'])})
         answer = public_reply(events)
         record['messages'].append({'role': 'assistant', 'content': answer, 'phase': phase})
         if self.verbose:
@@ -551,8 +577,9 @@ class ReplaySimulator:
         return output
 
 
-def run_phoenix(client, inputs, references, simulator, judge, repetitions, experiment_name, dataset_name):
+def run_phoenix(client, inputs, references, simulator, judge, repetitions, experiment_name, dataset_name, *, trace_endpoint=None):
     """Client injection also permits integration-contract tests without credentials."""
+    execution_started, execution_started_at = time.perf_counter(), now()
     payload = [{'input': case, 'output': references[case['id']]} for case in inputs]
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:12]
     # Immutable-by-content name: repeated runs reuse the same cases and answer keys.
@@ -566,8 +593,16 @@ def run_phoenix(client, inputs, references, simulator, judge, repetitions, exper
 
     reports = {}
     evaluators = create_evaluators(judge, report_store=reports) if judge is not None else None
+    mode = 'replay' if simulator.metadata.get('conversation_source') == 'phoenix_replay' else 'live'
+    if (getattr(judge, 'metadata', {}).get('evaluation_source') or '').startswith('presentation_only'):
+        mode = 'presentation_only'
 
+    @measured_execution(mode)
     def task(input):
+        current_metrics().case_id = input['id']
+        if trace_endpoint is not None:
+            headers = {'Authorization': 'Bearer ' + os.environ['PHOENIX_API_KEY']} if os.getenv('PHOENIX_API_KEY') else {}
+            current_metrics().trace_export = (trace_endpoint, headers)
         try:
             output = simulator(input)
         except Exception as exc:
@@ -576,6 +611,7 @@ def run_phoenix(client, inputs, references, simulator, judge, repetitions, exper
                 output = failed
             else:
                 raise
+        current_metrics().run_id = output.get('run_id')
         if evaluators is None:
             return output
         reports.setdefault(output['run_id'], {})['nivel_real'] = references[input['id']]['nivel_real']
@@ -589,14 +625,40 @@ def run_phoenix(client, inputs, references, simulator, judge, repetitions, exper
                 results[name] = {'label': 'Evaluación no disponible',
                                  'explanation': 'No se pudo completar la evaluación.',
                                  'error_type': type(exc).__name__}
-        return summary_output(output, results, input['municipio'], reports.get(output['run_id']))
+        return summary_output(output, results, input['municipio'], reports.get(output['run_id']),
+                              execution_metrics=current_metrics().snapshot())
 
-    return client.experiments.run_experiment(dataset=dataset, task=task,
+    result = client.experiments.run_experiment(dataset=dataset, task=task,
         evaluators=evaluators, repetitions=repetitions, retries=0,
         timeout=7200, experiment_name=experiment_name,
         experiment_metadata={'dataset_sha256': digest, **simulator.metadata,
                              **(judge.metadata if judge is not None else {}),
                              'presentation_version': PRESENTATION_VERSION})
+    if isinstance(result, dict) and 'task_runs' in result:
+        result['execution_summary'] = {'started_at': execution_started_at, 'finished_at': now(),
+                                       'duration_seconds': time.perf_counter() - execution_started,
+                                       'mode': mode, 'expected_conversations': len(inputs) * repetitions}
+    return result
+
+
+def publish_execution_summary(experiment, directory, endpoint):
+    """Persist run wall time separately from Phoenix's average conversation latency."""
+    summary = experiment.get('execution_summary') if isinstance(experiment, dict) else None
+    if summary is None:
+        return
+    path = Path(directory) / 'execution.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
+    import httpx
+    metadata = {**experiment.get('experiment_metadata', {}), 'execution_summary': summary}
+    identifier = experiment.get('experiment_id') or experiment.get('id')
+    headers = {'Authorization': 'Bearer ' + os.environ['PHOENIX_API_KEY']} if os.getenv('PHOENIX_API_KEY') else {}
+    try:
+        response = httpx.patch(endpoint.rstrip('/') + '/v1/experiments/' + quote(identifier, safe=''),
+                               json={'metadata': metadata}, headers=headers, timeout=15)
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        print(f'No se pudo registrar el tiempo total en Phoenix ({type(exc).__name__}); se conserva en {path}.', file=sys.stderr)
 
 
 def main(argv=None):
@@ -668,7 +730,8 @@ def main(argv=None):
             **replay.metadata, 'original_references': {example['input']['id']: example['output'] for example in dataset.examples},
             'current_references': references}, ensure_ascii=False, indent=2), encoding='utf-8')
         print(f'Reevaluación comparativa: {len(inputs)} casos, {replay.repetitions} conversaciones originales por caso. Respaldo: {output_dir}', flush=True)
-        result = run_phoenix(client, inputs, references, replay, judge, replay.repetitions, args.experiment_name, 'ril-education')
+        result = run_phoenix(client, inputs, references, replay, judge, replay.repetitions, args.experiment_name, 'ril-education', trace_endpoint=endpoint)
+        publish_execution_summary(result, output_dir, endpoint)
         report_path = write_run_report(result, output_dir, {case['id']: case['municipio'] for case in inputs},
                                        endpoint, expected_count=len(inputs) * replay.repetitions)
         print(f'Informe visual: {report_path.resolve()}', flush=True)
@@ -698,7 +761,8 @@ def main(argv=None):
     print(f'Casos: {len(inputs)}; conversaciones por caso: {args.repetitions}; intercambios: {args.exchanges}.', flush=True)
     print(f'RIL (versión declarada): {ril.agent_version}. Respaldo: {output_dir}', flush=True)
     experiment = run_phoenix(client, inputs, references, simulator, judge, args.repetitions,
-                             args.experiment_name, 'ril-education')
+                             args.experiment_name, 'ril-education', trace_endpoint=endpoint)
+    publish_execution_summary(experiment, output_dir, endpoint)
     report_path = write_run_report(experiment, output_dir, {case['id']: case['municipio'] for case in inputs},
                                    endpoint, expected_count=len(inputs) * args.repetitions)
     print(f'Informe visual: {report_path.resolve()}', flush=True)

@@ -8,7 +8,12 @@ from collections import Counter
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlparse
 
-PRESENTATION_VERSION = 'phoenix-summary-v10'
+if __package__:
+    from .execution_metrics import format_seconds, format_tokens, sum_usage
+else:
+    from execution_metrics import format_seconds, format_tokens, sum_usage
+
+PRESENTATION_VERSION = 'phoenix-summary-v11'
 
 
 def conversation_output(output):
@@ -19,9 +24,14 @@ def conversation_output(output):
     return output
 
 
-def summary_output(conversation, evaluations, municipality, assessment=None):
+def summary_output(conversation, evaluations, municipality, assessment=None, execution_metrics=None):
     """Phoenix previews messages; keep this display message outside RIL's history."""
     lines = [f'## Resultado de evaluación · {table_cell(municipality)}', '']
+    execution_metrics = execution_metrics or conversation.get('execution_metrics')
+    if execution_metrics:
+        lines.extend([f"**Tiempo de esta ejecución:** {format_seconds(execution_metrics['duration_seconds'])}. "
+                      f"**Consumo:** {format_tokens(execution_metrics['usage'])}.", '',
+                      execution_scope_note(execution_metrics), ''])
     if conversation.get('status') != 'completed':
         result = next(iter(evaluations.values()))
         lines.extend([f"**{result['label']}**", result['explanation']])
@@ -42,6 +52,14 @@ def summary_output(conversation, evaluations, municipality, assessment=None):
             lines.extend(plan_overview(assessment))
         if assessment is not None:
             lines.extend(assessment_details(assessment, evaluations))
+    if execution_metrics:
+        lines.extend(['', '### Tiempo y consumo por componente', '',
+                      '| Componente | Tiempo | Consumo informado |', '| --- | --- | --- |'])
+        for stage in execution_metrics['stages'].values():
+            lines.append('| ' + ' | '.join(map(table_cell, [stage['label'], format_seconds(stage['seconds']),
+                                                             format_tokens(stage['usage'])])) + ' |')
+        lines.append('El total informado incluye razonamiento. La caché forma parte de la entrada y no se suma otra vez. '
+                     'No se estima el consumo de llamadas sin metadatos; un reintento puede tener consumo desconocido.')
     lines.extend(['', 'La conversación completa y los eventos se conservan en el JSON de la salida.',
                   'Este resumen corresponde a la evaluación original; las reevaluaciones se consultan en las columnas de resultados.'])
     return {
@@ -52,7 +70,15 @@ def summary_output(conversation, evaluations, municipality, assessment=None):
         'conversation': conversation,
         'evaluations': evaluations,
         'assessment': assessment,
+        'execution_metrics': execution_metrics,
     }
+
+
+def execution_scope_note(metrics):
+    if metrics.get('mode') == 'live':
+        return 'Medición de la conversación nueva y su evaluación; el tiempo de RIL incluye la espera de la API ADK.'
+    return ('Medición de esta reproducción o reevaluación. El consumo y el tiempo originales de RIL '
+            'permanecen en la conversación guardada y no se suman como llamadas nuevas.')
 
 
 def summary_meaning(title, result, report=None):
@@ -278,6 +304,7 @@ def write_run_report(experiment, directory, municipalities=None, endpoint='http:
                      'repetition': task.get('repetition_number', 1),
                      'metrics': [metrics.get(name, {'label': 'Sin evaluación', 'explanation': 'Evaluación no disponible.'})
                                  for name in names], 'assessment': output.get('assessment') or {},
+                     'execution': output.get('execution_metrics') or conversation.get('execution_metrics'),
                      'failure': task.get('error') or conversation.get('failure_reason') or ''})
     case_order = {case: index for index, case in enumerate(municipalities)}
     rows.sort(key=lambda row: (case_order.get(row['case'], len(case_order)), row['case'], row['repetition']))
@@ -328,13 +355,17 @@ def write_run_report(experiment, directory, municipalities=None, endpoint='http:
     parts.extend(['</section><p class="note">El plan suma aciertos y resta problemas: no es una nota sobre 10. '
                   'En memoria, contenido correcto y escritura confirmada se comprueban por separado. '
                   'Un guardado confirmado por la herramienta no equivale a una lectura posterior de la base de datos.</p>',
+                  *execution_overview_html(experiment, rows, escape),
                   '<h2>Comparación por conversación</h2><label for="search">Buscar municipio o resultado</label> '
                   '<input id="search" type="search" placeholder="Por ejemplo: Nogoyá o revisión">',
-                  '<div class="table-wrap"><table><thead><tr><th>Municipio</th><th>Conversación</th><th>Plan</th><th>Diagnóstico</th><th>Memoria</th><th>Detalle</th></tr></thead><tbody>'])
+                  '<div class="table-wrap"><table><thead><tr><th>Municipio</th><th>Conversación</th><th>Plan</th><th>Diagnóstico</th><th>Memoria</th><th>Tiempo</th><th>Tokens informados</th><th>Detalle</th></tr></thead><tbody>'])
     for index, row in enumerate(rows):
         search = ' '.join([row['municipality'], row['case']] + [metric['label'] for metric in row['metrics']])
         parts.append(f'<tr class="case-row" data-search="{escape(search.casefold())}"><td><strong>{escape(row["municipality"])}</strong></td><td>{escape(row["repetition"])}</td>')
         parts.extend(f'<td>{badge(metric, column)}</td>' for column, metric in enumerate(row['metrics']))
+        execution = row['execution'] or {}
+        parts.append(f'<td>{escape(format_seconds(execution.get("duration_seconds")))}</td>'
+                     f'<td>{escape(format_tokens(execution.get("usage")))}</td>')
         parts.append(f'<td><a href="#case-{index}" data-open="case-{index}">Ver motivos</a></td></tr>')
     parts.extend(['</tbody></table></div><p id="empty" hidden>No hay conversaciones que coincidan con la búsqueda.</p>',
                   '<h2>Motivos y evidencias</h2><p>Abra un municipio para ver por qué recibió esos resultados. El historial y los eventos completos se conservan en los respaldos.</p>'])
@@ -343,6 +374,14 @@ def write_run_report(experiment, directory, municipalities=None, endpoint='http:
         parts.append(f'<details id="case-{index}" class="case-detail"><summary>{escape(row["municipality"])} · conversación {escape(row["repetition"])}</summary>')
         if row['failure']:
             parts.append(f'<p class="note">Conversación incompleta: {escape(row["failure"])}</p>')
+        if row['execution']:
+            execution = row['execution']
+            parts.append('<h3>Tiempo y consumo</h3><p>' + escape(execution_scope_note(execution)) + '</p>')
+            parts.append(table(('Componente', 'Tiempo', 'Entrada', 'Salida visible', 'Razonamiento', 'Caché de entrada', 'Total informado'), [
+                [stage['label'], format_seconds(stage['seconds']),
+                 *[stage['usage'].get(key) if stage['usage'].get(key) is not None else 'Sin datos'
+                   for key in ('input_tokens', 'output_tokens', 'reasoning_tokens', 'cached_input_tokens')],
+                 format_tokens(stage['usage'])] for stage in execution['stages'].values()]))
         parts.append('<h3>Plan</h3>')
         parts.append(f'<p>{escape(row["metrics"][0]["label"])}. {escape(summary_meaning("Plan", row["metrics"][0], report))}</p>')
         items = report.get('items') or []
@@ -385,6 +424,46 @@ document.querySelectorAll('[data-open]').forEach(link => {
     path = directory / 'report.html'
     path.write_text('\n'.join(parts), encoding='utf-8')
     return path
+
+
+def execution_overview_html(experiment, rows, escape):
+    executions = [row['execution'] for row in rows if row['execution']]
+    if not executions:
+        return ['<p class="note">Esta corrida no tiene mediciones de consumo del circuito. No se muestran ceros como si fueran datos.</p>']
+    summary = experiment.get('execution_summary') or experiment.get('experiment_metadata', {}).get('execution_summary', {})
+    usage = sum_usage([execution['usage'] for execution in executions] + [None] * (len(rows) - len(executions)))
+    scope = execution_scope_note(executions[0])
+    parts = ['<h2>Tiempo y tokens</h2>', f'<p>{escape(scope)}</p>', '<section class="totals">',
+             f'<p><strong>{escape(format_seconds(summary.get("duration_seconds")))}</strong> duración del experimento completo</p>',
+             f'<p><strong>{escape(format_tokens(usage))}</strong> consumo registrado de esta ejecución</p>',
+             f'<p><strong>{len(executions)} de {len(rows)}</strong> conversaciones con medición</p></section>',
+             '<p class="note">Los gráficos cuentan tokens informados, incluidos los de razonamiento. La caché ya está incluida en la entrada. '
+             'Las llamadas sin metadatos no se estiman; si faltan datos, el consumo es parcial. '
+             'La duración total incluye el registro y las evaluaciones y no equivale a sumar tiempos si hay ejecución en paralelo.</p>',
+             '<section class="charts">']
+    for key, title in (('seconds', 'Tiempo por conversación'), ('tokens', 'Tokens informados por conversación')):
+        values = [(row, (row['execution'] or {}).get('duration_seconds') if key == 'seconds'
+                   else ((row['execution'] or {}).get('usage') or {}).get('total_tokens')) for row in rows]
+        maximum = max((value for _, value in values if value is not None), default=0)
+        parts.append(f'<article class="chart"><h3>{title}</h3>')
+        for row, value in values:
+            label = format_seconds(value) if key == 'seconds' else format_tokens((row['execution'] or {}).get('usage'))
+            parts.append(f'<div class="bar-label"><span>{escape(row["municipality"])} · {escape(row["repetition"])}</span>'
+                         f'<strong>{escape(label)}</strong></div>')
+            if value is not None:
+                width = 100 * value / maximum if maximum else 0
+                parts.append(f'<div class="track"><div class="bar neutral" style="width:{width:.3f}%"></div></div>')
+        parts.append('</article>')
+    stage_usage = {}
+    for execution in executions:
+        for name, stage in execution['stages'].items():
+            stage_usage.setdefault(name, []).append(stage)
+    parts.append('<article class="chart"><h3>Consumo por componente</h3>')
+    for stages in stage_usage.values():
+        total = sum_usage([stage['usage'] for stage in stages])
+        parts.append(f'<p><strong>{escape(stages[0]["label"])}</strong><br>{escape(format_tokens(total))}</p>')
+    parts.append('</article></section>')
+    return parts
 
 
 REPORT_STYLE = """<style>

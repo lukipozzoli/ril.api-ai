@@ -12,6 +12,29 @@ class MemoryEvidence:
     calls: tuple[dict, ...] = ()
 
 
+def usage_events(events):
+    """One usage record per ADK model event, replacing repeated partial snapshots by ID."""
+    selected = {}
+    for position, event in enumerate(events):
+        if not isinstance(event, dict):
+            continue
+        usage = event.get('usageMetadata')
+        content = event.get('content') if isinstance(event.get('content'), dict) else {}
+        parts = content.get('parts') if isinstance(content.get('parts'), list) else []
+        model_event = usage is not None or (content.get('role') not in ('user', 'tool') and
+            any(isinstance(part, dict) and (part.get('text') or part.get('functionCall')) for part in parts))
+        if not model_event:
+            continue
+        identifier = event.get('id')
+        key = ('id', identifier) if isinstance(identifier, str) and identifier else ('position', position)
+        previous = selected.get(key)
+        if previous is not None and not previous['partial'] and event.get('partial'):
+            continue
+        selected[key] = {'event_id': identifier, 'usage': usage, 'partial': bool(event.get('partial')),
+                         'identified': isinstance(identifier, str) and bool(identifier), 'model': event.get('modelVersion')}
+    return list(selected.values())
+
+
 def public_reply(events):
     if not isinstance(events, list):
         raise ValueError('RIL no devolvió una lista de eventos')

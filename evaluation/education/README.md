@@ -26,7 +26,7 @@ python -m venv .venv
 ```
 
 El entorno de referencia usa Phoenix **20.22.0**, cliente **3.5.0**, `google-genai`
-**2.31.0** y `httpx` **0.28.1**. Las dependencias directas están fijadas en
+**2.31.0**, `httpx` **0.28.1** y `opentelemetry-api` **1.45.2**. Las dependencias directas están fijadas en
 `requirements.txt` y Compose usa la etiqueta oficial `version-20.22.0`, en lugar de `latest`.
 Para replicar una corrida, conserve además las versiones transitivas instaladas, la versión
 de Python, los modelos, los hashes de prompts y la versión declarada de RIL. Fijar paquetes
@@ -196,6 +196,54 @@ Este informe evita que los JSON del caso y la referencia ocupen la vista de comp
 Phoenix conserva su interfaz nativa y todo el detalle original. Generarlo no llama
 a RIL ni a Gemini y no cambia las evaluaciones. `--reevaluate-experiment`, que actualiza
 anotaciones del experimento original, no regenera las salidas ni este informe.
+
+### Tiempo y tokens
+
+Las corridas nuevas miden el tiempo de cada conversación y su evaluación, y desglosan
+las solicitudes a RIL, la generación del funcionario, el verificador y los jueces del
+plan y de la memoria. El tiempo de RIL incluye la espera completa de la API ADK:
+red, herramientas y procesamiento del agente. El tiempo de una llamada al modelo
+incluye sus reintentos y esperas. La duración del experimento completo incluye el
+registro en Phoenix y las anotaciones; se guarda en `execution.json` y en los metadatos
+del experimento (`execution_summary`). No se calcula sumando conversaciones, para
+que siga siendo válida si se ejecutan en paralelo.
+
+En Phoenix, active `Charts → Run latency` y `Charts → Token usage`. El primero muestra
+el promedio de duración de las tareas por experimento; cada ejecución conserva su tiempo
+individual. El segundo usa los contadores de entrada y generación publicados en spans
+LLM hijos de la tarea, con los tiempos de cada llamada y el mismo proyecto y trace ID
+del experimento. Los contadores se publican una sola vez, sin repetirlos en el padre.
+La CLI configura esa exportación automáticamente; si llama a `run_phoenix` directamente,
+pase `trace_endpoint` con la URL del mismo servidor que usa el cliente.
+El resumen de cada conversación
+y `report.html` también muestran tiempos y consumo por componente, y el informe agrega
+gráficos por conversación y el tiempo total de la corrida. Estas mediciones no son
+criterios de calidad ni alteran sus puntajes.
+
+Los tokens de RIL se leen de `usageMetadata` de los eventos ADK. Los de Gemini se leen
+de `usage_metadata`, incluyendo las respuestas que luego necesitan una corrección.
+Las repeticiones del mismo evento se identifican por su ID y se usa la versión final,
+sin sumar otra vez sus instantáneas parciales. Los eventos de herramientas sin consumo
+no cuentan como llamadas al modelo. Los tokens de razonamiento están incluidos en el
+total; los de caché ya pertenecen a la entrada y tampoco se suman nuevamente.
+Si el historial se envía en varias llamadas, sus tokens de entrada cuentan en cada
+llamada: se mide consumo acumulado, no la cantidad de palabras únicas de la conversación.
+
+Una respuesta sin contadores o un intento fallido deja el consumo desconocido. Se
+conserva la suma de los tokens informados y se marca como parcial; no se interpreta
+como cero ni se estima lo que falta. Si solo hay componentes conocidos, su suma se
+muestra como parcial. El gráfico nativo de Phoenix refleja los contadores informados;
+consulte su cobertura en el resumen antes de interpretar ese valor como consumo completo.
+La fuente de estas mediciones de RIL es ADK; la exportación de sus trazas internas
+tiene una configuración independiente.
+
+`execution_metrics` del respaldo de conversación contiene la medición hasta finalizar
+el diálogo; el respaldo de evaluación conserva la de los jueces. La salida principal
+de Phoenix reúne la medición de toda la tarea y conserva ambos respaldos originales.
+En una reproducción o reevaluación se registran las llamadas nuevas y su duración:
+los tokens y tiempos originales de RIL permanecen en la conversación guardada y no se
+agregan al consumo actual. Los experimentos históricos sin medición no adquieren
+automáticamente el consumo de Gemini que no se guardó en su momento.
 
 Por ejemplo: cinco positivos y dos negativos producen `puntaje_neto=3` y
 `puntaje_normalizado=3/14`. Un positivo presente aporta +1; un negativo presente aporta −1;
@@ -532,7 +580,7 @@ No intervienen al ejecutar `run.py` ni generan las conversaciones reales que se 
 
 ## Mapa de archivos
 
-El circuito tiene cuatro archivos Python principales:
+El punto de entrada es `run.py`; estos módulos separan el diálogo, la evaluación y la presentación:
 
 | Archivo | Qué hace y cuándo modificarlo |
 | --- | --- |
@@ -540,6 +588,7 @@ El circuito tiene cuatro archivos Python principales:
 | [evaluation.py](evaluation.py) | Reúne la evaluación: prompts enviados a Gemini, validación de evidencias, puntajes, temas y niveles de madurez, y revisión de los guardados. |
 | [adk_events.py](adk_events.py) | Interpreta eventos ADK: obtiene respuestas públicas y relaciona llamadas a memoria con sus confirmaciones. |
 | [phoenix_reporting.py](phoenix_reporting.py) | Convierte las evaluaciones en las tres métricas, etiquetas y explicaciones que muestra Phoenix. |
+| [execution_metrics.py](execution_metrics.py) | Mide tiempos y tokens por ejecución y componente, señala consumos incompletos y publica los contadores en la traza de la tarea. |
 | `instructions/` | Prompts del funcionario simulado, del juez del plan y del juez de memoria. |
 | `cases/` | Fichas de simulación y referencias esperadas de los nueve casos. |
 | `test_*.py` | Pruebas del diálogo, puntajes, evidencias, memoria y conexión con el SDK de Phoenix. |

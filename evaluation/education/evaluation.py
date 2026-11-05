@@ -6,6 +6,12 @@ import hashlib
 import json
 import re
 import threading
+import time
+
+if __package__:
+    from .execution_metrics import call_model, measured_execution, current_metrics
+else:
+    from execution_metrics import call_model, measured_execution, current_metrics
 
 
 # Plan scoring and maturity rules.
@@ -602,7 +608,7 @@ class ModelJudge:
             properties['requisitos']['items']['properties']['evidencia_ids']['items']['enum'] = [f['id'] for f in fragments] or ['sin-fragmentos']
             audit = {'id': item['id'], 'juicio_inicial': original}
             try:
-                revised = self._model.complete(self._instruction, {
+                revised = call_model('plan_judge', self._model, self._instruction, {
                     'historial': [dict(m, mensaje_indice=index) for index, m in enumerate(output['messages'])],
                     'fragmentos': fragments, 'grilla': [{k:criterion[k] for k in ('id','texto','fuente')}],
                     'revision_semantica': {'requisitos_obligatorios': requirements,
@@ -633,12 +639,12 @@ class ModelJudge:
             'grilla': [{'id': c['id'], 'texto': c['texto'], 'fuente': c['fuente']}
                        for c in expected['grilla']],
         }
-        judgment = self._model.complete(self._instruction, payload, schema=schema)
+        judgment = call_model('plan_judge', self._model, self._instruction, payload, schema=schema)
         # A single corrective pass for malformed evidence, not to improve the agent's grade.
         _, errors = validate_criteria(judgment, output['messages'], expected['grilla'])
         if errors:
             original = deepcopy(judgment)
-            judgment = self._model.complete(self._instruction, dict(payload,
+            judgment = call_model('plan_judge', self._model, self._instruction, dict(payload,
                 correccion={'errores': errors, 'instruccion': 'Corrija los IDs usando solo el catálogo. Si no ocurre, use evidencia_ids=[]. No cambie hechos ni invente citas.'}), schema=schema)
             judgment['correcciones_juez'] = [{'errores': errors, 'juicio_inicial': original}]
         return self.review_semantics(output, expected, judgment)
@@ -673,7 +679,7 @@ class ModelMemoryJudge:
         payload = {'registros': jobs}
         if correction is not None:
             payload['correccion_evidencia'] = correction
-        return self._model.complete(self._instruction, payload, schema=schema)
+        return call_model('memory_judge', self._model, self._instruction, payload, schema=schema)
 
 
 class EvaluationService:
@@ -705,7 +711,9 @@ class EvaluationService:
                     if self._tool_evaluator is not None else None)
             return self._tool_results[output['run_id']]
 
+    @measured_execution('evaluation')
     def __call__(self, output: dict, expected: dict) -> dict:
+        measured_started = time.perf_counter()
         if not isinstance(output, dict) or output.get('status') != 'completed':
             raise ValueError('No se evalúa una simulación fallida como si fuera completa')
         record = dict(self.metadata, run_id=output['run_id'], caso_id=output['caso_id'],
@@ -723,5 +731,7 @@ class EvaluationService:
             raise
         finally:
             record['finished_at'] = self._clock()
+            record['execution_metrics'] = current_metrics().snapshot(
+                stages=('plan_judge', 'memory_judge'), duration_seconds=time.perf_counter() - measured_started)
             self._store.append(record)
         return record
