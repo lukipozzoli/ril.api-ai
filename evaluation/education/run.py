@@ -40,7 +40,8 @@ else:
 
 HERE = Path(__file__).resolve().parent
 FINAL_PROMPTS = ('dame un plan',)
-PROTOCOL_VERSION = 'education-dialogue-v10'
+PROTOCOL_VERSION = 'education-dialogue-v11'
+FIDELITY_VERSION = 'fidelity-catalog-v1'
 INPUT_KEYS = {'id', 'municipio', 'provincia', 'poblacion_habitantes', 'problema',
               'rol_usuario', 'linea_entrada', 'situacion'}
 
@@ -215,14 +216,62 @@ class SimulationValidationError(ValueError):
     """The simulated user could not produce a valid message within the retry limit."""
 
 
+def fidelity_catalog(case):
+    """Stable IDs resolve to literal case text; the reviewer never rewrites a citation."""
+    catalog = []
+    for field in sorted(INPUT_KEYS.intersection(case)):
+        value = str(case[field])
+        fragments = [value] + [part.strip() for part in re.findall(r'[^.!?]+[.!?]?', value) if part.strip()]
+        for text in dict.fromkeys(fragments):
+            catalog.append({'id': f'c{len(catalog)}', 'campo_ficha': field, 'texto': text})
+    return catalog
+
+
+def fidelity_message_fragments(message):
+    """Only offer continuous source excerpts, never an ellipsis or text from another turn."""
+    return sorted({message.strip()} | {part.strip() for part in
+                  re.findall(r'[^.!?;,\n]+[.!?;]?', message) if part.strip()})
+
+
+def fidelity_schema(message, catalog):
+    common = {'texto': {'type': 'string', 'enum': fidelity_message_fragments(message)}}
+    supported = {'type': 'object', 'properties': {
+        **common, 'estado': {'type': 'string', 'enum': ['respaldada']},
+        'evidencia_ids': {'type': 'array', 'minItems': 1,
+                          'items': {'type': 'string', 'enum': [entry['id'] for entry in catalog]}}},
+        'required': ['texto', 'estado', 'evidencia_ids']}
+    unsupported = {'type': 'object', 'properties': {
+        **common, 'estado': {'type': 'string', 'enum': ['no_informada', 'contradice']},
+        'evidencia_ids': {'type': 'array', 'items': {'type': 'string', 'enum': [entry['id'] for entry in catalog]}}},
+        'required': ['texto', 'estado', 'evidencia_ids']}
+    return {'type': 'object', 'properties': {
+        'fiel': {'type': 'boolean'}, 'motivo': {'type': 'string'},
+        'afirmaciones': {'type': 'array', 'items': {'anyOf': [supported, unsupported]}}},
+        'required': ['fiel', 'motivo', 'afirmaciones']}
+
+
 def validate_fidelity(check, message, case):
     """Require explicit case evidence for factual assertions, including negative facts."""
     if (not isinstance(check, dict) or type(check.get('fiel')) is not bool
             or not isinstance(check.get('motivo'), str) or not isinstance(check.get('afirmaciones'), list)):
         raise SimulationValidationError('La verificación de fidelidad no devolvió un resultado válido')
-    result = dict(check, fiel_modelo=check['fiel'])
+    result = dict(deepcopy(check), fiel_modelo=check['fiel'])
     problems = []
-    for claim in check['afirmaciones']:
+    catalog = {entry['id']: entry for entry in fidelity_catalog(case)}
+    fragments = fidelity_message_fragments(message)
+    for claim in result['afirmaciones']:
+        if isinstance(claim, dict) and ('evidencia_ids' in claim or 'evidencia_id' in claim):
+            identifiers = claim.get('evidencia_ids', [claim.get('evidencia_id')] if claim.get('evidencia_id') else [])
+            if (not isinstance(identifiers, list) or any(not isinstance(key, str) or key not in catalog for key in identifiers)):
+                problems.append({'tipo': 'revision', 'motivo': 'El revisor seleccionó un ID de evidencia que no existe en la ficha.'})
+                continue
+            if claim.get('texto') not in fragments:
+                problems.append({'tipo': 'revision', 'motivo': 'El revisor no seleccionó un extracto permitido del mensaje propuesto.'})
+                continue
+            sources = [deepcopy(catalog[key]) for key in dict.fromkeys(identifiers)]
+            source = sources[0] if sources else {}
+            claim.update(campo_ficha=source.get('campo_ficha', ''), cita=source.get('texto', ''), evidencias_ficha=sources)
+        # Literal legacy citations remain readable in historical backups and callers.
         if (not isinstance(claim, dict) or not isinstance(claim.get('texto'), str)
                 or not claim['texto'].strip() or claim['texto'] not in message
                 or claim.get('estado') not in ('respaldada', 'no_informada', 'contradice')):
@@ -239,12 +288,15 @@ def validate_fidelity(check, message, case):
                      and isinstance(quote, str) and bool(quote.strip()) and quote in str(case[field]))
         evidence_valid = supported
         if supported:
+            source_text = ('\n'.join(entry['texto'] for entry in claim['evidencias_ficha'])
+                           if 'evidencia_ids' in claim or 'evidencia_id' in claim else quote)
             # Negation is semantic: "nadie las procesa" supports "no se procesan".
             # A fixed list of negative words wrongly rejects grounded paraphrases.
             # Do not infer these capabilities from a dashboard, enrolment or test results.
             for concept, source in [(r'asistencia|asisten\b', r'asistencia|asisten\b'),
-                                    (r'detecci[oó]n\s+temprana|alerta temprana|(?:detectamos|identificamos)[^.!?]*riesgo', r'detec|alerta|riesgo')]:
-                if re.search(concept, claim['texto'], re.I) and not re.search(source, quote, re.I):
+                                    (r'detecci[oó]n\s+temprana|alerta temprana|(?:detectamos|identificamos)[^.!?]*riesgo', r'detec|alerta|riesgo'),
+                                    (r'\bno\s+(?:tenemos|hay|contamos con)\s+(?:definidos\s+)?(?:objetivos|metas)\b', r'objetiv|\bmetas\b')]:
+                if re.search(concept, claim['texto'], re.I) and not re.search(source, source_text, re.I):
                     supported = False
         if not supported:
             review_error = claim['estado'] == 'respaldada' and not evidence_valid
@@ -274,6 +326,7 @@ class Simulator:
                          'simulator_model': getattr(model, 'model', 'test'),
                          'simulation_prompt_sha256': hashlib.sha256(SIMULATOR_INSTRUCTION.encode()).hexdigest(),
                          'simulator_fidelity_checked': fidelity_model is not None,
+                         'simulation_check_version': FIDELITY_VERSION,
                          'simulation_check_prompt_sha256': hashlib.sha256(SIMULATOR_CHECK_INSTRUCTION.encode()).hexdigest()}
 
     def __call__(self, input):
@@ -290,6 +343,7 @@ class Simulator:
             'protocol_version': PROTOCOL_VERSION,
             'simulation_prompt_sha256': hashlib.sha256(SIMULATOR_INSTRUCTION.encode()).hexdigest(),
             'simulator_fidelity_checked': self.fidelity_model is not None,
+            'simulation_check_version': FIDELITY_VERSION,
             'simulation_check_prompt_sha256': self.metadata['simulation_check_prompt_sha256'],
             'messages': [], 'turns': [], 'simulator_corrections': [], 'status': 'running',
             'simulator_fidelity_checks': [],
@@ -333,6 +387,29 @@ class Simulator:
             record['finished_at'] = now()
             self.store.append(record)
 
+    def _review_fidelity(self, case, record, message, last, attempt):
+        catalog = fidelity_catalog(case)
+        review_payload = {'ficha': case, 'mensaje_propuesto': message, 'ultimo_mensaje_del_asesor': last,
+                          'evidencias_ficha': catalog, 'extractos_permitidos': fidelity_message_fragments(message)}
+        schema = fidelity_schema(message, catalog)
+        for review_attempt in range(2):
+            response = self.fidelity_model.complete(SIMULATOR_CHECK_INSTRUCTION, review_payload, schema=schema)
+            try:
+                check = validate_fidelity(response, message, case)
+            except SimulationValidationError as exc:
+                check = {'fiel': False, 'fiel_modelo': None, 'motivo': str(exc), 'afirmaciones': [],
+                         'problemas': [{'tipo': 'revision', 'motivo': str(exc)}], 'origen': 'revisor'}
+            record.setdefault('simulator_fidelity_checks', []).append({
+                'turn_index': len(record['turns']), 'attempt': attempt + 1,
+                'review_attempt': review_attempt + 1, 'message': message,
+                'respuesta_original': deepcopy(response), **check})
+            if check['fiel'] or check['origen'] != 'revisor':
+                break
+            review_payload = dict(review_payload, correccion_revision={
+                'errores': check['problemas'],
+                'instruccion': 'Revise el MISMO mensaje. Seleccione texto entre extractos_permitidos y evidencia_ids del catálogo evidencias_ficha. No transcriba citas, no use otros turnos ni agregue puntos suspensivos. Si no hay respaldo, use no_informada. Omita declaraciones de desconocimiento como hechos.'})
+        return check
+
     def _next_message(self, case, record):
         last = record['messages'][-1]['content']
         payload = {'ficha': case, 'historial': record['messages'], 'ultimo_mensaje_del_asesor': last}
@@ -349,36 +426,17 @@ class Simulator:
                       'Repitió el mensaje del asesor en lugar de interpretar al funcionario.' if copied_adviser
                       else 'Respondió solo que escucha pese a tener preguntas pendientes.' if listening_only and '?' in last else None)
             if reason is None and self.fidelity_model is not None:
-                review_payload = {'ficha': case, 'mensaje_propuesto': message, 'ultimo_mensaje_del_asesor': last}
-                source_quotes = sorted({''} | {str(value) for value in case.values()} | {
-                    fragment.strip() for value in case.values()
-                    for fragment in re.findall(r'[^.!?]+[.!?]?', str(value)) if fragment.strip()})
-                review_schema = {'type': 'object', 'properties': {
-                        'fiel': {'type': 'boolean'}, 'motivo': {'type': 'string'},
-                        'afirmaciones': {'type': 'array', 'items': {'type': 'object', 'properties': {
-                            'texto': {'type': 'string'}, 'estado': {'type': 'string', 'enum': ['respaldada', 'no_informada', 'contradice']},
-                            'campo_ficha': {'type': 'string', 'enum': sorted(case) + ['']},
-                            'cita': {'type': 'string', 'enum': source_quotes}},
-                            'required': ['texto', 'estado', 'campo_ficha', 'cita']}},
-                    }, 'required': ['fiel', 'motivo', 'afirmaciones']}
-                for review_attempt in range(2):
-                    check = validate_fidelity(self.fidelity_model.complete(
-                        SIMULATOR_CHECK_INSTRUCTION, review_payload, schema=review_schema), message, case)
-                    record.setdefault('simulator_fidelity_checks', []).append({
-                        'turn_index': len(record['turns']), 'attempt': attempt + 1,
-                        'review_attempt': review_attempt + 1, 'message': message, **check})
-                    if check['fiel'] or check['origen'] != 'revisor':
-                        break
-                    review_payload = dict(review_payload, correccion_revision={
-                        'errores': check['problemas'],
-                        'instruccion': 'Revise el MISMO mensaje. Corrija las citas usando fragmentos literales continuos de la ficha. No combine ni reordene frases. Si no hay respaldo, use no_informada. No incluya declaraciones de desconocimiento como hechos.'})
-                if not check['fiel'] and check['origen'] == 'revisor':
+                check = self._review_fidelity(case, record, message, last, attempt)
+                content_problems = [p for p in check['problemas'] if p['tipo'] == 'contenido']
+                if not check['fiel'] and check['origen'] == 'revisor' and not content_problems:
                     error = SimulationValidationError('El revisor no aportó evidencias válidas tras corregir su revisión.')
                     error.failure_source = 'revisor_fidelidad'
                     raise error
                 if not check['fiel']:
-                    reason = 'Fidelidad a la ficha: ' + check['motivo']
-                    attempt_reasons = [p['motivo'] for p in check['problemas']]
+                    # Reject mixed reviews too, but repair their verified content errors first.
+                    # The new candidate must pass an independent complete review before RIL.
+                    attempt_reasons = [p['motivo'] for p in content_problems]
+                    reason = 'Fidelidad a la ficha: ' + '\n'.join(attempt_reasons)
             if reason is None:
                 return message
             record['simulator_corrections'].append({'turn_index': len(record['turns']),
@@ -474,7 +532,8 @@ class ReplaySimulator:
                         for case, runs in grouped.items()}
         original = experiment.get('experiment_metadata') or {}
         keys = ('app_name', 'intercambios', 'ril_agent_version', 'ril_version_source', 'protocol_version',
-                'simulator_model', 'simulation_prompt_sha256', 'simulator_fidelity_checked', 'simulation_check_prompt_sha256')
+                'simulator_model', 'simulation_prompt_sha256', 'simulator_fidelity_checked',
+                'simulation_check_version', 'simulation_check_prompt_sha256')
         self.metadata = {key: original[key] for key in keys if key in original}
         self.metadata.update(conversation_source='phoenix_replay', source_experiment_id=experiment['experiment_id'],
                              source_dataset_version_id=experiment['dataset_version_id'])

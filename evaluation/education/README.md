@@ -365,7 +365,7 @@ No se borra la memoria entre turnos de una misma conversación: debe conservarse
 el agente mantenga el contexto. La separación entre pruebas se obtiene con usuarios nuevos;
 no hace falta eliminar registros de corridas anteriores ni se limpian datos de otros usuarios.
 
-El protocolo `education-dialogue-v10` incorpora al historial las preguntas y opciones visibles
+El protocolo actual `education-dialogue-v11` incorpora al historial las preguntas y opciones visibles
 que devuelve `ask_context_agent`, además del texto público del agente. No expone resultados
 internos de otras herramientas al funcionario simulado. Ese mismo historial público se usa
 como evidencia para el juez y queda registrado en Phoenix y en el respaldo local.
@@ -392,8 +392,16 @@ pueden inyectar `fidelity_model`; los metadatos indican si estuvo activo.
 El control desglosa las afirmaciones positivas y negativas y exige citas literales de la
 ficha; decir que un dato no está informado no autoriza a afirmar que no existe. Se revisa
 especialmente que no se deduzcan asistencia o detección temprana de pruebas o tableros.
-Las citas se eligen entre valores y oraciones existentes de la ficha mediante el esquema
-de respuesta. Detectar casos puntuales por avisos escolares no se confunde con alerta temprana.
+Tampoco se puede afirmar que faltan objetivos definidos usando solo una descripción
+del problema de aprendizaje; si ese dato no está disponible, corresponde declarar desconocimiento.
+El revisor selecciona `evidencia_ids` de un catálogo de valores y oraciones de la ficha;
+Python recupera los campos y las citas literales, sin pedirle al modelo que las transcriba.
+Puede usar varios IDs para respaldar hechos de campos diferentes en un mismo extracto.
+El esquema exige al menos un ID para marcar una afirmación como respaldada y limita
+`texto` a extractos continuos del mensaje propuesto: no admite reconstrucciones con
+`[...]` ni frases copiadas de otros turnos. Los IDs y las citas recuperadas se conservan
+en el respaldo, junto con `respuesta_original` y `simulation_check_version=fidelity-catalog-v1`.
+Detectar casos puntuales por avisos escolares no se confunde con alerta temprana.
 Las paráfrasis negativas respaldadas se aceptan por significado: «nadie las procesa»
 puede respaldar «no se procesan». No se exige repetir la misma palabra negativa.
 Los reintentos editan el borrador rechazado y reciben todos los errores previos, para
@@ -401,9 +409,13 @@ conservar las partes válidas y no introducir nuevos supuestos al regenerar desd
 Cada revisión reúne todos los agregados sin respaldo; no se detiene en el primero.
 El desconocimiento explícito se acepta aunque el revisor lo etiquete como respaldado sin cita;
 una contradicción señalada por el revisor sigue impidiendo el envío.
-Si el revisor aporta citas inválidas, se le pide una única corrección sobre el mismo mensaje,
-conservando ambas revisiones. Si no puede corregirlas, Phoenix muestra «Falló la revisión
-de la simulación», sin puntaje; no se atribuye una invención al funcionario.
+Si el revisor devuelve referencias inválidas, se le pide una única corrección sobre el
+mismo mensaje, conservando ambas revisiones. Si persisten y no hay un error de contenido
+identificado con un extracto válido, Phoenix muestra «Falló la revisión de la simulación»,
+sin puntaje; no se atribuye una invención al funcionario. Si hay errores de contenido y
+de revisión juntos, se rechaza el borrador y se devuelven al simulador los errores de
+contenido válidamente identificados. La nueva propuesta debe pasar otra revisión completa
+antes de enviarse a RIL; nunca se acepta el borrador defectuoso ni se reenvía un turno ya enviado.
 
 Las tres métricas actuales son `Calidad de las recomendaciones`, `Diagnóstico guardado`
 y `Datos guardados correctamente`. Los experimentos históricos conservan los nombres

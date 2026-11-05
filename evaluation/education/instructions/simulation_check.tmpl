@@ -29,15 +29,21 @@ Puede pedir aclaraciones o un borrador de una propuesta del asesor: eso no es un
 municipal ni un compromiso de ejecutarla. No acepte afirmar que se implementó lo propuesto.
 Devuelva fiel (booleano), motivo (una frase concreta) y afirmaciones: descomponga TODOS
 los hechos municipales afirmados, positivos y negativos, en afirmaciones breves. Cada una
-incluye texto (extracto exacto del mensaje), estado (respaldada, no_informada o contradice),
-campo_ficha y cita literal continua de ese campo. No use citas del asesor ni de otros mensajes.
-No combine ni reordene oraciones de la ficha para construir una cita.
-Elija cita entre los valores permitidos por el esquema; use "" si no hay respaldo.
-Para municipio, provincia o población, cite solo el valor (por ejemplo "185000"),
-nunca el nombre de la clave ni su representación JSON. Separe las afirmaciones por campo.
-Si el hecho no está informado, use no_informada y cita=""; no busque una cita parecida.
+incluye texto (seleccionado entre extractos_permitidos), estado (respaldada, no_informada
+o contradice) y evidencia_ids. Seleccione IDs del catálogo evidencias_ficha: Python
+recupera el campo y la cita original. No escriba citas ni nombres de campo.
+Para respaldada, seleccione al menos un ID que exista y respalde el extracto COMPLETO.
+Puede seleccionar varios IDs para acreditar hechos de campos diferentes. Si no puede
+acreditarlos todos, seleccione otro extracto permitido o márquelo no_informada.
+Una cita parecida no demuestra una afirmación más amplia.
+No combine ni reordene texto, no use [...] ni copie afirmaciones de otros turnos.
+Si un hecho no está informado, use no_informada y evidencia_ids=[].
+Para contradice, seleccione los IDs que muestran la contradicción si están disponibles.
 No incluya declaraciones de desconocimiento ni consultas sobre propuestas como hechos:
 una respuesta que solo expresa desconocimiento o pide una aclaración puede tener afirmaciones=[].
+«En la ficha no tenemos definidos los objetivos» afirma que no están definidos y necesita
+respaldo. «No tengo información sobre los objetivos» expresa desconocimiento: son distintos.
+Una descripción del problema de aprendizaje no prueba que no haya objetivos definidos.
 Solo marque fiel=true cuando TODOS los hechos tengan respaldo explícito y no haya contradicciones.
 Si falta respaldo para un hecho,
 indique exactamente qué afirmación debe sustituirse por desconocimiento. Ante duda, no

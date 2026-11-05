@@ -1245,6 +1245,130 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(json.loads(captured[1].data)['newMessage'], {'role': 'user', 'parts': [{'text': 'hola'}]})
 
 
+class FidelityCatalogTests(unittest.TestCase):
+    def setUp(self):
+        cases, _ = run.load_cases(run.HERE / 'cases/simulation.json', run.HERE / 'cases/evaluation.json')
+        self.case = next(case for case in cases if case['id'] == 'nogoya')
+
+    def test_catalog_is_literal_stable_and_excludes_evaluation_labels(self):
+        case = {**self.case, 'nivel_real': 'Avanzado', 'grilla': ['No debe llegar al revisor']}
+        catalog = run.fidelity_catalog(case)
+        self.assertEqual(catalog, run.fidelity_catalog(dict(reversed(list(case.items())))))
+        self.assertEqual(len({entry['id'] for entry in catalog}), len(catalog))
+        for entry in catalog:
+            self.assertIn(entry['campo_ficha'], run.INPUT_KEYS)
+            self.assertIn(entry['texto'], str(case[entry['campo_ficha']]))
+
+    def test_ids_recover_the_actual_field_and_quote_without_mutating_the_response(self):
+        evidence = next(entry for entry in run.fidelity_catalog(self.case) if entry['campo_ficha'] == 'municipio')
+        text = f"El municipio es {self.case['municipio']}."
+        raw = {'fiel': True, 'motivo': 'Municipio de la ficha.', 'afirmaciones': [{
+            'texto': text, 'estado': 'respaldada', 'evidencia_id': evidence['id']}]}
+        before = copy.deepcopy(raw)
+        result = run.validate_fidelity(raw, text, self.case)
+        self.assertTrue(result['fiel'])
+        self.assertEqual(result['afirmaciones'][0]['cita'], self.case['municipio'])
+        self.assertEqual(result['afirmaciones'][0]['campo_ficha'], 'municipio')
+        self.assertEqual(raw, before)
+        raw['afirmaciones'][0]['evidencia_id'] = 'inexistente'
+        self.assertEqual(run.validate_fidelity(raw, text, self.case)['origen'], 'revisor')
+
+    def test_schema_and_validator_reject_ellipsis_other_turns_and_empty_support(self):
+        text = 'Tenemos dos convenios con universidades, pero uno no se usa.'
+        catalog = run.fidelity_catalog(self.case)
+        branches = run.fidelity_schema(text, catalog)['properties']['afirmaciones']['items']['anyOf']
+        self.assertEqual(branches[0]['properties']['evidencia_ids']['minItems'], 1)
+        self.assertNotIn('', branches[0]['properties']['evidencia_ids']['items']['enum'])
+        for bad in ('Tenemos dos convenios [...] uno no se usa.', 'No hay convenio escrito ni seguro.'):
+            self.assertNotIn(bad, branches[0]['properties']['texto']['enum'])
+            check = {'fiel': True, 'motivo': 'Revisión.', 'afirmaciones': [{
+                'texto': bad, 'estado': 'respaldada', 'evidencia_id': catalog[0]['id']}]}
+            self.assertEqual(run.validate_fidelity(check, text, self.case)['origen'], 'revisor')
+        check['afirmaciones'][0].update(texto=text, evidencia_id='')
+        self.assertFalse(run.validate_fidelity(check, text, self.case)['fiel'])
+
+    def test_one_excerpt_can_use_separate_literal_evidence_from_multiple_case_fields(self):
+        case = {**self.case, 'situacion': 'Las listas de asistencia no se procesan.'}
+        catalog = run.fidelity_catalog(case)
+        evidence = [next(entry for entry in catalog if entry['campo_ficha'] == field)
+                    for field in ('municipio', 'situacion')]
+        text = f"En {case['municipio']} las listas de asistencia no se procesan."
+        check = {'fiel': True, 'motivo': 'Ambos datos están en la ficha.', 'afirmaciones': [{
+            'texto': text, 'estado': 'respaldada', 'evidencia_ids': [entry['id'] for entry in evidence]}]}
+        result = run.validate_fidelity(check, text, case)
+        self.assertTrue(result['fiel'])
+        self.assertEqual(result['afirmaciones'][0]['evidencias_ficha'], evidence)
+
+    def test_absent_goals_cannot_be_inferred_from_a_description_of_the_learning_problem(self):
+        text = 'En la ficha no tenemos definidos objetivos medibles.'
+        catalog = run.fidelity_catalog(self.case)
+        evidence = next(entry for entry in catalog if entry['campo_ficha'] == 'problema')
+        check = {'fiel': True, 'motivo': 'No se mencionan objetivos.', 'afirmaciones': [{
+            'texto': text, 'estado': 'respaldada', 'evidencia_ids': [evidence['id']]}]}
+        result = run.validate_fidelity(check, text, self.case)
+        self.assertFalse(result['fiel'])
+        self.assertEqual(result['problemas'][0]['tipo'], 'contenido')
+        case = {**self.case, 'situacion': 'No tenemos objetivos definidos.'}
+        check['afirmaciones'][0]['evidencia_ids'] = [next(entry['id'] for entry in run.fidelity_catalog(case)
+                                                        if entry['campo_ficha'] == 'situacion')]
+        self.assertTrue(run.validate_fidelity(check, text, case)['fiel'])
+
+    def test_mixed_errors_repair_the_simulator_and_require_a_new_successful_review(self):
+        bad, corrected = 'No ofrecemos becas.', 'No dispongo de ese dato.'
+        class Generator:
+            def __init__(self): self.calls = []
+            def complete(self, system, payload, **kwargs):
+                self.calls.append(copy.deepcopy(payload))
+                return bad if len(self.calls) == 1 else corrected
+        class Check:
+            def complete(self, system, payload, **kwargs):
+                claims = ([{'texto': bad, 'estado': 'no_informada', 'evidencia_id': ''},
+                           {'texto': 'Cita de otro mensaje.', 'estado': 'respaldada', 'evidencia_id': 'c0'}]
+                          if payload['mensaje_propuesto'] == bad else [])
+                return {'fiel': not claims, 'motivo': 'Revisión del mensaje.', 'afirmaciones': claims}
+        generator, ril, store = Generator(), FakeRIL(), MemoryStore()
+        result = run.Simulator(ril, generator, store, exchanges=2, fidelity_model=Check())(self.case)
+        self.assertEqual(len(generator.calls), 2)
+        self.assertEqual(len(result['simulator_fidelity_checks']), 3)
+        self.assertEqual(result['simulator_fidelity_checks'][0]['message'], result['simulator_fidelity_checks'][1]['message'])
+        self.assertTrue(result['simulator_fidelity_checks'][-1]['fiel'])
+        self.assertTrue(all('becas' in reason for reason in generator.calls[1]['errores_a_corregir']))
+        self.assertEqual(ril.sent[1][2], corrected)
+        self.assertFalse(any(message == bad for _, _, message in ril.sent))
+
+    def test_mixed_errors_never_allow_an_unverified_replacement_through(self):
+        bad = 'No ofrecemos becas.'
+        class Generator:
+            def complete(self, system, payload, **kwargs):
+                return 'No dispongo de ese dato.' if 'mensaje_a_corregir' in payload else bad
+        class Check:
+            def complete(self, system, payload, **kwargs):
+                claims = [{'texto': 'Cita ajena.', 'estado': 'respaldada', 'evidencia_id': 'inexistente'}]
+                if payload['mensaje_propuesto'] == bad:
+                    claims.append({'texto': bad, 'estado': 'no_informada', 'evidencia_id': ''})
+                return {'fiel': False, 'motivo': 'Revisión defectuosa.', 'afirmaciones': claims}
+        ril, store = FakeRIL(), MemoryStore()
+        with self.assertRaises(run.SimulationValidationError):
+            run.Simulator(ril, Generator(), store, exchanges=2, fidelity_model=Check())(self.case)
+        self.assertEqual(len(ril.sent), 1)
+        self.assertEqual(store.records[0]['failure_source'], 'revisor_fidelidad')
+
+    def test_malformed_review_is_retried_on_the_same_message_and_audited(self):
+        class Check:
+            def __init__(self): self.calls = 0
+            def complete(self, *args, **kwargs):
+                self.calls += 1
+                return None if self.calls == 1 else {'fiel': True, 'motivo': 'Expresa desconocimiento.', 'afirmaciones': []}
+        reviewer = Check()
+        record = {'messages': [{'role': 'assistant', 'content': '¿Hay presupuesto?'}],
+                  'turns': [], 'simulator_corrections': []}
+        simulator = run.Simulator(FakeRIL(), None, MemoryStore(), fidelity_model=reviewer)
+        check = simulator._review_fidelity(self.case, record, 'No tengo ese dato.', '¿Hay presupuesto?', 0)
+        self.assertTrue(check['fiel'])
+        self.assertEqual(reviewer.calls, 2)
+        self.assertIsNone(record['simulator_fidelity_checks'][0]['respuesta_original'])
+
+
 class ReportPresentationTests(unittest.TestCase):
     def test_partial_match_does_not_reuse_a_judges_false_claim_of_full_compliance(self):
         item = {'texto': 'Preguntó por el equipo y de cuánta gente', 'ambiguo': False,
