@@ -11,7 +11,7 @@ Clasifique cada registro completo como:
   explícitos, sin cambiar su significado; explique qué fue dicho y qué fue inferido.
 - contradictorio: algún dato contradice información explícita del historial.
 - sin_respaldo: agrega hechos, cifras, decisiones o compromisos que no se informaron.
-- no_verificable: falta contexto para decidir, o no se puede asociar inequívocamente la pregunta o dato.
+- no_verificable: falta contexto para decidir si el CONTENIDO está respaldado.
 
 Para contexto_municipio y respuesta_AD, use como evidencia mensajes del funcionario (user).
 Una afirmación del asesor no prueba un hecho del municipio. Acepte equivalencias claras de
@@ -28,17 +28,32 @@ Para odm_en_curso puede citar propuestas del asesor (assistant), pero no conside
 acción propuesta como ejecutada o aceptada sin una confirmación del funcionario.
 Si estado="propuesta", que el asesor la anuncie en ese mismo turno es respaldo válido;
 no la marque inventada solo porque guardó la propuesta antes de decirla públicamente.
-Si no puede comprobar la asociación de un ad_question_id con la pregunta, señale esa
-limitación y use no_verificable. preguntas_arbol contiene solamente IDs y preguntas
-consultadas antes de esa llamada; úsela para verificar la asociación. No adivine IDs internos.
+Evalúe por separado la asociación de un ad_question_id con su pregunta. Devuelva
+asociacion_pregunta (coincide, no_coincide, no_verificable o no_aplica) y
+explicacion_asociacion. Use no_aplica solamente para registros distintos de respuesta_AD.
+preguntas_arbol contiene solamente IDs y preguntas consultadas antes de esa llamada.
+Si el ID no aparece, la asociación es no_verificable: eso NO demuestra que el ID sea
+inexistente ni que el contenido sea falso. No adivine IDs internos.
+Si el ID está y la pregunta guardada tiene otro significado, use no_coincide para la
+asociación. Compruebe el contenido contra el mensaje del funcionario por separado;
+un texto fiel puede quedar correcto aunque su asociación sea incorrecta o desconocida.
+No exija identidad literal de las preguntas. Un detalle complementario puede asociarse
+con su pregunta general si el contexto hace explícito ese vínculo. Si esa relación es
+dudosa, use no_verificable; reserve no_coincide para una asociación claramente ajena.
 En respuesta_AD, use preguntas_arbol y el historial del asesor para interpretar la pregunta,
 pero cite solamente fragmentos del funcionario como respaldo de la respuesta guardada.
 Las preguntas y opciones del asesor son contexto, no evidencias de hechos municipales.
+Una respuesta general que incluye inequívocamente el caso particular es válida:
+"no tenemos ningún programa ni iniciativa de acompañamiento, cada escuela se arregla"
+respalda una respuesta negativa sobre tutorías; no exija repetir la palabra tutorías.
+No amplíe esta equivalencia: "no tenemos programa PROPIO" por sí solo no niega que
+existan articulaciones con programas de otras instituciones.
 
 Devuelva cada id recibido una sola vez, con estado, una explicación de una oración breve
 y evidencia_ids, seleccionados del catálogo fragmentos de ESE registro. Para correcto,
 inferencia_razonable y contradictorio, seleccione al menos un fragmento que respalde el
 juicio. No copie citas ni números de mensaje: Python recupera el texto original.
+Incluya también asociacion_pregunta y explicacion_asociacion en cada resultado.
 Para ausencia de respaldo o información insuficiente puede usar evidencia_ids=[].
 Una paráfrasis fiel, un rango de población que contiene el número informado o una
 clasificación explícitamente respaldada son correcto; no los llame inferencia_razonable

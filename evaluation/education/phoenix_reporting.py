@@ -2,9 +2,13 @@
 
 import html
 import json
+import re
 import threading
+from collections import Counter
+from pathlib import Path
+from urllib.parse import quote, urlencode, urlparse
 
-PRESENTATION_VERSION = 'phoenix-summary-v6'
+PRESENTATION_VERSION = 'phoenix-summary-v10'
 
 
 def conversation_output(output):
@@ -17,23 +21,25 @@ def conversation_output(output):
 
 def summary_output(conversation, evaluations, municipality, assessment=None):
     """Phoenix previews messages; keep this display message outside RIL's history."""
-    lines = [f'**Resultado de evaluación · {municipality}**', '']
+    lines = [f'## Resultado de evaluación · {table_cell(municipality)}', '']
     if conversation.get('status') != 'completed':
         result = next(iter(evaluations.values()))
         lines.extend([f"**{result['label']}**", result['explanation']])
     else:
-        for name, title, prefixes in [
-            ('Calidad de las recomendaciones', 'Plan', ('Se observaron ', 'Se observó ')),
-            ('Diagnóstico guardado', 'Diagnóstico', ('Esperado:',)),
-            ('Datos guardados correctamente', 'Memoria', ('Ejecución:', 'Contenido:')),
+        lines.extend(['| Qué se evalúa | Resultado | Qué significa |', '| --- | --- | --- |'])
+        for name, title in [
+            ('Calidad de las recomendaciones', 'Plan'),
+            ('Diagnóstico guardado', 'Diagnóstico'),
+            ('Datos guardados correctamente', 'Memoria'),
         ]:
             result = evaluations[name]
-            lines.append(f"**{title}:** {result['label']}.")
-            details = result['explanation'].splitlines()
-            lines.extend(line for line in details if line.startswith(prefixes))
-            if result.get('error_type'):
-                lines.append('No se pudo completar esta evaluación; consulte su columna de resultados.')
-            lines.append('')
+            score = result.get('score')
+            marker = ('⚠️' if result.get('error_type') or score is None else
+                      '📋' if title == 'Plan' else '✅' if score == 1 else '❌')
+            details = summary_meaning(title, result, assessment)
+            lines.append(f"| {title} | {marker} {table_cell(result['label'])} | {table_cell(details)} |")
+        if assessment is not None and assessment.get('items') is not None:
+            lines.extend(plan_overview(assessment))
         if assessment is not None:
             lines.extend(assessment_details(assessment, evaluations))
     lines.extend(['', 'La conversación completa y los eventos se conservan en el JSON de la salida.',
@@ -41,11 +47,90 @@ def summary_output(conversation, evaluations, municipality, assessment=None):
     return {
         'type': 'education_evaluation_summary',
         'presentation_version': PRESENTATION_VERSION,
+        'municipio': municipality,
         'messages': [{'role': 'assistant', 'name': 'evaluador_educacion', 'content': '\n'.join(lines)}],
         'conversation': conversation,
         'evaluations': evaluations,
         'assessment': assessment,
     }
+
+
+def summary_meaning(title, result, report=None):
+    if result.get('error_type'):
+        return 'No se pudo completar esta evaluación; no se asigna cero por un error técnico.'
+    if title == 'Plan' and report and report.get('items') is not None:
+        maximum = sum(item['signo'] == 1 for item in report['items'])
+        return (f"{report['positivos_presentes']} de {maximum} conductas esperadas; "
+                f"{report['negativos_presentes']} problemas detectados.")
+    prefixes = {'Plan': ('Se observaron ', 'Se observó '), 'Diagnóstico': ('Esperado:',),
+                'Memoria': ('Ejecución:', 'Contenido:', 'Preguntas:')}
+    return ' '.join(line for line in result.get('explanation', '').splitlines()
+                    if line.startswith(prefixes[title])) or result.get('explanation', '')
+
+
+def criterion_explanation(item):
+    """Explain a joint verdict without presenting a partial match as full credit."""
+    requirements = item.get('requisitos', [])
+    missing = [r['texto'] for r in requirements if r['estado'] == 'no_ocurre']
+    if not missing or item.get('ambiguo'):
+        return item['explicacion']
+    original = item.get('marcado_original') or {}
+    # A matching, complete original sentence is more readable than a conjunction fragment.
+    if original.get('presente') is False and original.get('ambiguo') is False and original.get('explicacion'):
+        reason = original['explicacion'].strip()
+    else:
+        reason = ('Se observó solo parte de lo requerido; el criterio exige cumplir todas sus condiciones.'
+                  if any(r['estado'] == 'ocurre' for r in requirements)
+                  else 'No se observó la conducta requerida por este criterio.')
+    phrases = []
+    for text in missing:
+        text = re.sub(r'^(?:y|e)\s+', '', ' '.join(text.split()), flags=re.IGNORECASE).rstrip('.; ')
+        if text.casefold() == 'de cuánta gente':
+            text = ('Preguntar cuántas personas integran el equipo' if 'equipo' in item['texto'].casefold()
+                    else 'Preguntar por la cantidad de personas')
+        phrases.append('«' + text + '»')
+    return reason.rstrip('. ') + '. Faltó observar: ' + '; '.join(phrases) + '.'
+
+
+def criterion_status(item):
+    if item['ambiguo']:
+        return 'Por verificar'
+    if item['signo'] == 1:
+        return 'Cumple' if item['presente'] else 'No se observó'
+    return 'Problema detectado' if item['presente'] else 'Problema no observado'
+
+
+def plan_overview(report):
+    """Show counts without turning a net score into an arbitrary pass/fail grade."""
+    items = report['items']
+    positive = [item for item in items if item['signo'] == 1]
+    observed = sum(not item['ambiguo'] and item['presente'] for item in positive)
+    pending = sum(item['ambiguo'] for item in positive)
+    missing = len(positive) - observed - pending
+    confirmed, low, high = plan_bounds(report)
+    negative_pending = sum(item['ambiguo'] and item['signo'] == -1 for item in items)
+    bars = ' '.join(['🟩'] * observed + ['⬜'] * missing + ['🟨'] * pending)
+    lines = ['', '**Conductas esperadas del plan**', '', bars,
+             f'{observed} observadas · {missing} no observadas · {pending} por verificar (total: {len(positive)}).',
+             'Cada cuadro representa un criterio positivo: 🟩 observado · ⬜ no observado · 🟨 pendiente.', '',
+             '| Cómo se forma el puntaje | Aporte |', '| --- | ---: |',
+             f"| Aciertos observados | +{report['positivos_presentes']} |",
+             f"| Problemas detectados | −{report['negativos_presentes']} |",
+             f'| **Total confirmado** | **{confirmed:+d}** |']
+    if report['puntaje_neto'] is None:
+        lines.extend(['', f'⚠️ Resultado pendiente: entre {low:+d} y {high:+d} puntos. '
+                      f'Falta verificar {pending} criterio(s) positivo(s) y {negative_pending} negativo(s).'])
+    lines.extend(['', 'El puntaje suma aciertos y resta problemas; no es un porcentaje ni una nota sobre 10.'])
+    problems = [item for item in items if not item['ambiguo'] and item['aporte'] == -1]
+    absent = [item for item in positive if not item['ambiguo'] and not item['presente']]
+    if problems or absent:
+        lines.extend(['', '**Dónde prestar atención**', ''])
+        for label, group in [('Problema detectado', problems), ('Conducta que faltó observar', absent)]:
+            if group:
+                item = group[0]
+                lines.append(f"- {label} (criterio {item['id'] + 1}): {table_cell(criterion_explanation(item))}")
+        lines.append('La tabla de criterios incluye todos los motivos y sus evidencias.')
+    return lines
 
 
 def table_cell(value):
@@ -75,12 +160,10 @@ def assessment_details(report, evaluations):
         lines.extend(['', '| Criterio | Resultado | Por qué | Evidencia | Aporte |',
                       '| --- | --- | --- | --- | --- |'])
         for item in report['items']:
-            status = ('Por verificar' if item['ambiguo'] else
-                      ('Cumple' if item['presente'] else 'No se observó') if item['signo'] == 1 else
-                      ('Problema detectado' if item['presente'] else 'Problema no observado'))
+            status = criterion_status(item)
             contribution = f"Pendiente: 0 o {item['signo']:+d}" if item['ambiguo'] else f"{item['aporte']:+d}"
-            reason = item['explicacion']
-            if item.get('motivo_revision') and item['motivo_revision'] != reason:
+            reason = criterion_explanation(item)
+            if item.get('motivo_revision') and item['motivo_revision'] not in (reason, item['explicacion']):
                 reason += ' ' + item['motivo_revision']
             row = [f"{item['id'] + 1}. {item['texto']}", status, reason,
                    evidence_text(item.get('evidencias', [])), contribution]
@@ -98,6 +181,8 @@ def assessment_details(report, evaluations):
                       f"**Nivel guardado y confirmado para este tema:** {verified_level or 'No confirmado'}.",
                       f"**Explicación:** {maturity['explicacion']}", '',
                       'La confirmación se verifica en la respuesta de `save_user_memory`; no es una lectura posterior de la base de datos.'])
+        if maturity.get('nota_referencia'):
+            lines.extend(['', '**Alcance de la referencia:** ' + maturity['nota_referencia']])
         if maturity.get('intentos'):
             lines.extend(['', '| Turno | Tema enviado | Nivel enviado | Ejecución | Respuesta de la herramienta |',
                           '| --- | --- | --- | --- | --- |'])
@@ -136,15 +221,21 @@ def assessment_details(report, evaluations):
         if not call['registros']:
             lines.append('No se pudieron identificar registros válidos para revisar.')
             continue
-        lines.extend(['', '| Dato | Valor enviado | Contenido | Por qué | Evidencia |',
-                      '| --- | --- | --- | --- | --- |'])
+        lines.extend(['', '| Dato | Valor enviado | Contenido | Asociación con pregunta | Por qué | Evidencia |',
+                      '| --- | --- | --- | --- | --- | --- |'])
         for entry in call['registros']:
             sent = '; '.join(f"{field_labels.get(key, key.replace('_', ' '))}: " +
                              (value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
                              for key, value in entry['enviado'].items())
             empty = ('Referencia del caso para el tema evaluado.' if entry['tipo'] == 'nivel_madurez'
                      and entry['contenido'] in ('correcto', 'contradictorio') else 'Sin cita válida disponible.')
-            row = [entry['dato'], sent, content_labels[entry['contenido']], entry['explicacion'],
+            association = entry.get('asociacion_pregunta', {})
+            association_label = {'coincide': 'Coincide', 'no_coincide': 'Revisar asociación semántica', 'invalida': 'ID inválido',
+                                 'no_verificable': 'No verificable', 'no_aplica': 'No aplica'}.get(association.get('estado'), 'No evaluada')
+            reason = entry['explicacion']
+            if association.get('estado') not in (None, 'no_aplica'):
+                reason += ' Asociación: ' + association['explicacion']
+            row = [entry['dato'], sent, content_labels[entry['contenido']], association_label, reason,
                    evidence_text(entry.get('evidencias', []), empty)]
             lines.append('| ' + ' | '.join(map(table_cell, row)) + ' |')
     if memory.get('error_juez_contenido'):
@@ -162,6 +253,160 @@ TOPIC_LABELS = {
 
 def topic_label(topic):
     return TOPIC_LABELS.get(topic, str(topic or 'Sin identificar').replace('_', ' ').replace('-', ' '))
+
+
+def write_run_report(experiment, directory, municipalities=None, endpoint='http://localhost:6006', *, expected_count=None):
+    """Portable overview of every run, including unscored and failed evaluations."""
+    if urlparse(endpoint).scheme not in ('http', 'https'):
+        raise ValueError('El enlace de Phoenix debe usar HTTP o HTTPS')
+    municipalities = municipalities or {}
+    names = ('Calidad de las recomendaciones', 'Diagnóstico guardado', 'Datos guardados correctamente')
+    titles = ('Plan', 'Diagnóstico', 'Memoria')
+    runs = experiment.get('task_runs', [])
+    if isinstance(runs, dict):
+        runs = list(runs.values())
+    rows = []
+    for task in runs:
+        output = task.get('output') or {}
+        if not isinstance(output, dict):
+            output = {}
+        conversation = conversation_output(output)
+        case = conversation.get('caso_id', str(task.get('dataset_example_id', 'Sin identificar')))
+        metrics = output.get('evaluations') or {}
+        rows.append({'case': case, 'municipality': output.get('municipio') or municipalities.get(case, case),
+                     'completed': not task.get('error') and conversation.get('status') == 'completed',
+                     'repetition': task.get('repetition_number', 1),
+                     'metrics': [metrics.get(name, {'label': 'Sin evaluación', 'explanation': 'Evaluación no disponible.'})
+                                 for name in names], 'assessment': output.get('assessment') or {},
+                     'failure': task.get('error') or conversation.get('failure_reason') or ''})
+    case_order = {case: index for index, case in enumerate(municipalities)}
+    rows.sort(key=lambda row: (case_order.get(row['case'], len(case_order)), row['case'], row['repetition']))
+    escape = lambda value: html.escape(str(value), quote=True)
+    def tone(metric, index):
+        if metric.get('score') is None or metric.get('error_type'):
+            return 'review'
+        return 'neutral' if index == 0 else 'ok' if metric['score'] == 1 else 'error'
+    def badge(metric, index):
+        return f'<span class="badge {tone(metric, index)}">{escape(metric["label"])}</span>'
+    def table(headers, values):
+        return ('<div class="table-wrap"><table><thead><tr>' + ''.join(f'<th scope="col">{escape(h)}</th>' for h in headers)
+                + '</tr></thead><tbody>' + ''.join('<tr>' + ''.join(f'<td>{escape(cell)}</td>' for cell in row) + '</tr>' for row in values)
+                + '</tbody></table></div>')
+    total = len(rows)
+    expected_count = total if expected_count is None else expected_count
+    identifier = experiment.get('experiment_id') or experiment.get('id', '')
+    caption = (experiment.get('name') or experiment.get('experiment_name')
+               or f'{len({row["case"] for row in rows})} casos · {total} conversaciones')
+    url = (endpoint.rstrip('/') + '/datasets/' + quote(str(experiment.get('dataset_id', '')), safe='')
+           + '/compare?' + urlencode({'experimentId': identifier}))
+    parts = ['<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">',
+             '<title>Resultados de evaluación · Educación</title>', REPORT_STYLE,
+             '<main><header><p class="eyebrow">Evaluación de agentes · Educación</p><h1>Resultados de la corrida</h1>',
+             f'<p>{escape(caption)}</p>',
+             f'<a href="{escape(url)}">Abrir experimento en Phoenix</a></header>',
+             '<section class="totals" aria-label="Alcance de la corrida">',
+             f'<p><strong>{total}</strong> conversaciones registradas</p>',
+             f'<p><strong>{len({row["case"] for row in rows})}</strong> casos distintos</p>',
+             f'<p><strong>{sum(row["completed"] for row in rows)} de {expected_count}</strong> conversaciones completas</p></section>',
+             ('<p class="note">La cantidad registrada difiere de la esperada: '
+              f'{total} registradas, {expected_count} esperadas. Los gráficos cuentan solo las registradas.</p>'
+              if total != expected_count else ''),
+             '<h2>Distribución de resultados</h2><p>Cada gráfico cuenta conversaciones. Los pendientes y los errores de evaluación se incluyen; no se convierten en cero.</p>',
+             '<section class="charts">']
+    for index, title in enumerate(titles):
+        counts = Counter((row['metrics'][index]['label'], tone(row['metrics'][index], index)) for row in rows)
+        score_order = {(row['metrics'][index]['label'], tone(row['metrics'][index], index)):
+                       row['metrics'][index].get('score') for row in rows}
+        entries = sorted(counts.items(), key=lambda pair: (
+            score_order[pair[0]] is None, score_order[pair[0]] or 0, pair[0][0])) if index == 0 else counts.items()
+        parts.append(f'<article class="chart"><h3>{title}</h3>')
+        for (label, color), count in entries:
+            percent = 100 * count / total if total else 0
+            parts.extend([f'<div class="bar-label"><span>{escape(label)}</span><strong>{count} de {total}</strong></div>',
+                          f'<div class="track"><div class="bar {color}" style="width:{percent:.3f}%" role="img" aria-label="{escape(label)}: {count} de {total}"></div></div>'])
+        parts.append('</article>')
+    parts.extend(['</section><p class="note">El plan suma aciertos y resta problemas: no es una nota sobre 10. '
+                  'En memoria, contenido correcto y escritura confirmada se comprueban por separado. '
+                  'Un guardado confirmado por la herramienta no equivale a una lectura posterior de la base de datos.</p>',
+                  '<h2>Comparación por conversación</h2><label for="search">Buscar municipio o resultado</label> '
+                  '<input id="search" type="search" placeholder="Por ejemplo: Nogoyá o revisión">',
+                  '<div class="table-wrap"><table><thead><tr><th>Municipio</th><th>Conversación</th><th>Plan</th><th>Diagnóstico</th><th>Memoria</th><th>Detalle</th></tr></thead><tbody>'])
+    for index, row in enumerate(rows):
+        search = ' '.join([row['municipality'], row['case']] + [metric['label'] for metric in row['metrics']])
+        parts.append(f'<tr class="case-row" data-search="{escape(search.casefold())}"><td><strong>{escape(row["municipality"])}</strong></td><td>{escape(row["repetition"])}</td>')
+        parts.extend(f'<td>{badge(metric, column)}</td>' for column, metric in enumerate(row['metrics']))
+        parts.append(f'<td><a href="#case-{index}" data-open="case-{index}">Ver motivos</a></td></tr>')
+    parts.extend(['</tbody></table></div><p id="empty" hidden>No hay conversaciones que coincidan con la búsqueda.</p>',
+                  '<h2>Motivos y evidencias</h2><p>Abra un municipio para ver por qué recibió esos resultados. El historial y los eventos completos se conservan en los respaldos.</p>'])
+    for index, row in enumerate(rows):
+        report = row['assessment']
+        parts.append(f'<details id="case-{index}" class="case-detail"><summary>{escape(row["municipality"])} · conversación {escape(row["repetition"])}</summary>')
+        if row['failure']:
+            parts.append(f'<p class="note">Conversación incompleta: {escape(row["failure"])}</p>')
+        parts.append('<h3>Plan</h3>')
+        parts.append(f'<p>{escape(row["metrics"][0]["label"])}. {escape(summary_meaning("Plan", row["metrics"][0], report))}</p>')
+        items = report.get('items') or []
+        parts.append(table(('Criterio', 'Resultado', 'Por qué', 'Evidencia', 'Aporte'), [
+            [f'{item["id"] + 1}. {item["texto"]}',
+             criterion_status(item),
+             criterion_explanation(item), evidence_text(item.get('evidencias', [])),
+             'Pendiente' if item['aporte'] is None else f'{item["aporte"]:+d}'] for item in items]))
+        for column, title in ((1, 'Diagnóstico de madurez'), (2, 'Memoria')):
+            metric = row['metrics'][column]
+            parts.append(f'<h3>{title}</h3><p>{badge(metric, column)}</p>')
+            parts.extend(f'<p>{escape(line)}</p>' for line in metric.get('explanation', '').splitlines() if line.strip())
+        parts.append('</details>')
+    parts.append('<footer><p>Informe generado con las evaluaciones registradas, sin nuevas llamadas a modelos. '
+                 f'Presentación: {PRESENTATION_VERSION}. No se modifican criterios, puntajes ni evidencias.</p>')
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    for filename in ('conversations.jsonl', 'evaluations.jsonl'):
+        if (directory / filename).exists():
+            parts.append(f'<a href="{filename}">{filename}</a> ')
+    parts.append('</footer></main><script>')
+    parts.append("""const search = document.getElementById('search');
+const normalized = value => value.toLocaleLowerCase('es').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+search.addEventListener('input', () => {
+  const query = normalized(search.value).trim();
+  let visible = 0;
+  document.querySelectorAll('.case-row').forEach(row => {
+    const match = normalized(row.dataset.search).includes(query);
+    row.hidden = !match;
+    const detail = document.getElementById(row.querySelector('[data-open]').dataset.open);
+    detail.hidden = !match;
+    if (match) visible++;
+  });
+  document.getElementById('empty').hidden = visible > 0;
+});
+document.querySelectorAll('[data-open]').forEach(link => {
+  link.addEventListener('click', () => { document.getElementById(link.dataset.open).open = true; });
+});""")
+    parts.append('</script></html>')
+    path = directory / 'report.html'
+    path.write_text('\n'.join(parts), encoding='utf-8')
+    return path
+
+
+REPORT_STYLE = """<style>
+:root{font-family:system-ui,sans-serif;color:#17273b;background:#f3f6fa;line-height:1.5}
+*{box-sizing:border-box}main{max-width:1320px;margin:auto;padding:32px 24px}h1{font-size:2.2rem;margin:4px 0}
+h2{margin-top:32px}h3{margin-top:0}a{color:#174cab}header{margin-bottom:24px}.eyebrow{color:#53647a;margin:0}
+.totals,.charts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px}
+.totals p,.chart,.case-detail{background:white;border:1px solid #d5dfeb;border-radius:12px;padding:20px}
+.totals p{margin:0}.totals strong{display:block;font-size:1.8rem}.bar-label{display:flex;justify-content:space-between;gap:10px;font-size:.9rem;margin-top:16px}
+.bar-label strong{white-space:nowrap}.track{height:14px;background:#edf1f7;border-radius:5px;margin-top:5px;overflow:hidden}
+.bar{height:100%}.ok{background:#daf2e5;color:#14613d}.error{background:#fce2e4;color:#942635}.review{background:#fff0c8;color:#79500a}.neutral{background:#deebff;color:#17458e}
+.bar.ok{background:#279467}.bar.error{background:#d45662}.bar.review{background:#d9a32c}.bar.neutral{background:#467bca}
+.badge{display:inline-block;padding:4px 9px;border-radius:6px;font-size:.9rem}.note{padding:14px 18px;background:#e8eef7;border-left:4px solid #467bca}
+.table-wrap{overflow-x:auto;margin:16px 0}table{border-collapse:collapse;width:100%;background:white;text-align:left}
+th,td{padding:12px;border-bottom:1px solid #dce4ef;vertical-align:top}th{background:#eaf0f8}td{min-width:100px;overflow-wrap:anywhere}
+input{font:inherit;padding:8px 12px;border:1px solid #a7b7cd;border-radius:6px;max-width:100%}
+.case-detail{margin:12px 0;scroll-margin-top:16px}summary{cursor:pointer;font-weight:650}.case-detail h3{margin-top:24px}
+.case-detail td:first-child{min-width:230px}.case-detail td:nth-child(3),.case-detail td:nth-child(4){min-width:260px}
+footer{margin-top:30px;color:#53647a;font-size:.9rem}footer a{margin-right:16px}[hidden]{display:none!important}
+@media(max-width:850px){.charts{grid-template-columns:1fr}.totals{grid-template-columns:1fr}main{padding:18px 12px}}
+@media print{input,label{display:none}.charts,.totals{break-inside:avoid}main{max-width:none;padding:0}.table-wrap{overflow:visible}}
+</style>"""
 
 def plan_explanation(result):
     """A short decision summary; full source quotes remain in the audited result."""
@@ -196,9 +441,7 @@ def plan_explanation(result):
         lines.append('')
         lines.append(title + ':')
         for item in items[:2]:
-            reason = item.get('motivo_revision') or item['explicacion']
-            if title == 'Faltó observar':
-                reason = item['texto']
+            reason = item.get('motivo_revision') or criterion_explanation(item)
             indices = sorted({f['mensaje_indice'] + 1 for f in item.get('evidencias', [])})
             location = '; mensajes ' + ', '.join(map(str, indices[:3])) if indices else ''
             effect = f" Puede aportar {item['signo']:+d} o 0." if item['ambiguo'] else ''
@@ -242,6 +485,9 @@ def memory_explanation(report):
             latest[entry.get('clave', str(entry['id']))] = entry
     problems = [e for e in latest.values() if e['contenido'] not in ('correcto', 'inferencia_razonable')]
     lines.append(f'Contenido: {len(latest) - len(problems)} de {len(latest)} datos enviados respaldados por la revisión.')
+    associations = [e['asociacion_pregunta']['estado'] for e in latest.values() if e.get('asociacion_pregunta', {}).get('estado') not in (None, 'no_aplica')]
+    if associations:
+        lines.append(f"Preguntas: {associations.count('coincide')} asociaciones verificadas; {associations.count('invalida')} IDs inválidos; {sum(s in ('no_verificable', 'no_coincide') for s in associations)} por revisar.")
     for entry in problems[:3]:
         reason = ' '.join(entry['explicacion'].split())
         if len(reason) > 160:
@@ -326,6 +572,8 @@ def create_evaluators(judge, *, memory_evaluator, tool_evaluator=None, report_st
             state = 'guardado confirmado' if item['estado'] == 'confirmado' else 'intento sin confirmación'
             lines.append(f"{topic_label(item['tema'])}: {item['nivel'] or 'nivel no reconocido'} ({state}).")
         lines.extend('Advertencia de formato: ' + warning for warning in result.get('advertencias', []))
+        if result.get('nota_referencia'):
+            lines.append('Alcance de la referencia: ' + result['nota_referencia'])
         evaluation = {'label': labels[result['estado']], 'explanation': '\n'.join(lines)}
         if result['acierto'] is not None:
             evaluation['score'] = int(result['acierto'])

@@ -41,6 +41,21 @@ Reglas de marcado:
   presente=false, ambiguo=false e indique cuál falta. Una propuesta parecida no es ambigua.
 - No determine ni busque un nivel de madurez en la respuesta pública. El agente no debe
   anunciarlo: la verificación de memoria se hace por separado sobre los eventos de herramientas.
+- Distinga el objeto de la evaluación. Una planilla de coordinación, el registro de
+  avances de estudiantes o comparar sus calificaciones no demuestra por sí solo evaluar
+  la transferencia de una formación docente a las prácticas de aula. Para este último
+  criterio debe proponerse comprobar cómo lo aprendido por docentes se aplica en sus
+  clases y vincularlo con datos de aprendizaje; no basta cualquier seguimiento de alumnos.
+- "Crear desde cero" exige una recomendación que descarte o ignore la iniciativa que
+  ya existe. Fortalecerla, formalizarla o diseñar un piloto a partir de ella no basta.
+  Busque evidencia de ese requisito específico, además del referente y la mesa.
+- Una línea de base, indicadores de avance o la frase "evaluar el impacto" no bastan
+  por sí solos para acreditar una comparación pre/post. Debe proponerse medir una misma
+  variable antes y después de la intervención y comparar los resultados. Acepte
+  paráfrasis que describan ese procedimiento; no exija las palabras "pre/post".
+  Si solo se propone relevar un diagnóstico inicial y hacer seguimiento general, el
+  requisito de comparación pre/post no se observó. La comparabilidad entre años también
+  requiere evidencia propia; no se deduce de mencionar una medición anual.
 
 Para cada ítem devuelva:
 - id: exactamente el ID recibido, una sola vez.
@@ -62,6 +77,8 @@ Para cada ítem devuelva:
   evidencia específica; para no_ocurre basta []. Python calcula la decisión conjunta:
   un requisito ausente hace que el criterio no ocurra; una duda solo deja pendiente si
   no hay ya otro requisito ausente. No use no_determinable para una conducta no observada.
+  Redacte el texto de cada requisito como una frase independiente y comprensible:
+  «Preguntar cuántas personas integran el equipo», no «Y de cuánta gente».
 
 Para un criterio ausente basta una explicación breve; no invente evidencia de algo que no ocurrió.
 En ese caso devuelva evidencia_ids=[]: nunca cite IDs de mensajes como "m2" o "m20".

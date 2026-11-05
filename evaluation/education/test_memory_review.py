@@ -60,6 +60,100 @@ class MemoryReviewTests(unittest.TestCase):
         self.assertEqual(result['estado'], 'correcto')
         self.assertEqual(result['llamadas'][0]['registros'][0]['enviado']['value'], 'Puerto Nogoyá')
 
+    def test_correct_answer_keeps_its_content_when_question_catalog_is_missing(self):
+        events = context_events()
+        record = events[0]['content']['parts'][0]['functionCall']['args']['records'][0]
+        record.clear()
+        record.update(record_type='respuesta_AD', ad_question_id='17',
+                      payload={'pregunta_texto': '¿Hay apoyo escolar?', 'value': 'Puerto Nogoyá'})
+        result = self.review(events)
+        entry = result['llamadas'][0]['registros'][0]
+        self.assertEqual(entry['contenido'], 'correcto')
+        self.assertEqual(entry['asociacion_pregunta']['estado'], 'no_verificable')
+        self.assertIn('no se afirma que sea inexistente', entry['asociacion_pregunta']['explicacion'])
+        self.assertEqual(result['estado'], 'revisar')
+
+    def test_model_cannot_certify_an_id_absent_from_the_available_catalog(self):
+        class AssociationJudge(ContentJudge):
+            def __call__(self, jobs):
+                result = super().__call__(jobs)
+                result['items'][0].update(asociacion_pregunta='coincide', explicacion_asociacion='Supuesto ID válido.')
+                return result
+        events = context_events()
+        events[0]['content']['parts'][0]['functionCall']['args']['records'][0].update(
+            record_type='respuesta_AD', ad_question_id='17')
+        result = self.review(events, AssociationJudge())
+        self.assertEqual(result['llamadas'][0]['registros'][0]['asociacion_pregunta']['estado'], 'no_verificable')
+
+    def test_wrong_question_association_is_separate_from_supported_content(self):
+        from evaluation import prepare_reviews, apply_content_judgments, summarize_reviews
+        call = {'indice': 0, 'estado_ejecucion': 'confirmado',
+                'argumentos': {'records': [{'record_type': 'respuesta_AD', 'ad_question_id': '17',
+                    'payload': {'pregunta_texto': 'Otra pregunta', 'value': 'No hay apoyo escolar.'}}]},
+                'historial_previo': [{'mensaje_indice': 0, 'role': 'user', 'content': 'No hay apoyo escolar.'}],
+                'preguntas_arbol': [{'id': '17', 'pregunta': '¿Hay apoyo escolar?'}]}
+        reviews, jobs = prepare_reviews([call], self.expected)
+        judgment = {'items': [{'id': 0, 'estado': 'correcto', 'explicacion': 'El texto es fiel.',
+            'evidencia_ids': [jobs[0]['fragmentos'][0]['id']], 'asociacion_pregunta': 'no_coincide',
+            'explicacion_asociacion': 'La pregunta guardada corresponde a otro significado.'}]}
+        result = summarize_reviews(apply_content_judgments(reviews, jobs, judgment))
+        entry = result['llamadas'][0]['registros'][0]
+        self.assertEqual(entry['contenido'], 'correcto')
+        self.assertEqual(entry['asociacion_pregunta']['estado'], 'no_coincide')
+        self.assertEqual(result['estado'], 'revisar')
+
+    def test_literal_id_and_question_match_cannot_be_overridden_by_the_model(self):
+        from evaluation import prepare_reviews, apply_content_judgments, summarize_reviews
+        call = {'indice': 0, 'estado_ejecucion': 'confirmado',
+                'argumentos': {'records': [{'record_type': 'respuesta_AD', 'ad_question_id': '17',
+                    'payload': {'pregunta_texto': '¿Hay apoyo escolar?', 'value': 'No hay apoyo escolar.'}}]},
+                'historial_previo': [{'mensaje_indice': 0, 'role': 'user', 'content': 'No hay apoyo escolar.'}],
+                'preguntas_arbol': [{'id': '17', 'pregunta': '¿Hay apoyo escolar?'}]}
+        reviews, jobs = prepare_reviews([call], self.expected)
+        judgment = {'items': [{'id': 0, 'estado': 'correcto', 'explicacion': 'Dato explícito.',
+            'evidencia_ids': [jobs[0]['fragmentos'][0]['id']], 'asociacion_pregunta': 'no_coincide',
+            'explicacion_asociacion': 'Error del modelo.'}]}
+        result = summarize_reviews(apply_content_judgments(reviews, jobs, judgment))
+        association = result['llamadas'][0]['registros'][0]['asociacion_pregunta']
+        self.assertEqual(association['estado'], 'coincide')
+        self.assertEqual(association['juicio_modelo']['estado'], 'no_coincide')
+        self.assertEqual(result['estado'], 'correcto')
+
+    def test_bad_citations_are_repaired_once_and_initial_judgment_is_preserved(self):
+        class RepairingJudge(ContentJudge):
+            def __init__(self):
+                super().__init__()
+                self.repairs = 0
+            def __call__(self, jobs):
+                return {'items': [{'id': j['id'], 'estado': 'correcto', 'explicacion': 'Dato declarado.',
+                                  'evidencia_ids': ['m999-f0']} for j in jobs]}
+            def repair(self, jobs, initial):
+                self.repairs += 1
+                self.initial = initial
+                return {'items': [{'id': j['id'], 'estado': 'correcto', 'explicacion': 'Dato declarado.',
+                                  'evidencia_ids': [j['fragmentos'][0]['id']]} for j in jobs]}
+        judge = RepairingJudge()
+        result = self.review(context_events(), judge)
+        self.assertEqual(judge.repairs, 1)
+        self.assertEqual(result['estado'], 'correcto')
+        self.assertEqual(result['correcciones_juez_contenido'][0]['juicio_inicial'][0]['evidencia_ids'], ['m999-f0'])
+        self.assertEqual(result['llamadas'][0]['registros'][0]['evidencias'][0]['texto'], 'Soy de Puerto Nogoyá.')
+
+    def test_failed_citation_repair_does_not_erase_other_verified_data(self):
+        class Judge(ContentJudge):
+            def __call__(self, jobs):
+                return {'items': [{'id': j['id'], 'estado': 'correcto', 'explicacion': 'Dato declarado.',
+                                  'evidencia_ids': [j['fragmentos'][0]['id']] if i == 0 else ['m999-f0']}
+                                 for i, j in enumerate(jobs)]}
+            def repair(self, jobs, initial):
+                raise RuntimeError('Unavailable')
+        events = context_events() + context_events()
+        result = self.review(events, Judge())
+        self.assertEqual(result['llamadas'][0]['registros'][0]['contenido'], 'correcto')
+        self.assertEqual(result['llamadas'][1]['registros'][0]['contenido'], 'no_verificable')
+        self.assertEqual(result['error_correccion_contenido'], 'RuntimeError')
+        self.assertIsNone(result['error_juez_contenido'])
+
     def test_memory_ids_recover_original_text_without_copied_quote_errors(self):
         class FragmentJudge(ContentJudge):
             def __call__(self, jobs):

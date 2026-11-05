@@ -13,7 +13,7 @@ import threading
 LEVELS = ('Bajo', 'Intermedio', 'Avanzado')
 SIZES = ('Chico', 'Mediano', 'Grande')
 SCORING_VERSION = 'net-positive-minus-negative-v1'
-MATURITY_TOPIC_VERSION = 'problem-topic-v3'
+MATURITY_TOPIC_VERSION = 'explicit-case-topic-v4'
 TOPIC_QUESTIONS = {
     '22': 'problema_abandono-escolar',
     '17': 'programas_refuerzo-aprendizajes',
@@ -181,7 +181,8 @@ def score_criteria(items: list[dict]) -> dict:
 def evaluate_plan(judgment: dict, messages: list[dict], expected: dict) -> dict:
     items, errors = validate_criteria(judgment, messages, expected['grilla'])
     return dict(items=items, nivel_real=expected['nivel_real'], tamano=expected['tamano'],
-                errores_validacion=errors, correcciones_juez=judgment.get('correcciones_juez', []), **score_criteria(items))
+                errores_validacion=errors, correcciones_juez=judgment.get('correcciones_juez', []),
+                revisiones_semanticas=judgment.get('revisiones_semanticas', []), **score_criteria(items))
 
 
 def evaluate_maturity(evidence, expected: dict) -> dict:
@@ -211,6 +212,7 @@ def evaluate_maturity(evidence, expected: dict) -> dict:
     observed_level = next(iter(confirmed)) if len(confirmed) == 1 else None
     target = canonical_topic(expected.get('tema_madurez'))
     base = dict(nivel_guardado=observed_level, acierto=None, intentos=attempts, tema_esperado=target,
+                nivel_referencia=expected.get('nivel_real'), nota_referencia=expected.get('nota_madurez'),
                 advertencias=list(dict.fromkeys(warnings)), verificacion='confirmacion_herramienta',
                 niveles_por_tema=[{'tema': topic, 'nivel': item['nivel'], 'estado': item['estado']}
                                   for topic, item in latest.items()])
@@ -258,6 +260,27 @@ def evaluate_maturity(evidence, expected: dict) -> dict:
 
 CONTENT_STATES = ('correcto', 'inferencia_razonable', 'contradictorio', 'sin_respaldo', 'no_verificable')
 RECORD_TYPES = ('contexto_municipio', 'respuesta_AD', 'nivel_madurez', 'odm_en_curso')
+
+
+def question_association(record, call):
+    if record.get('record_type') != 'respuesta_AD':
+        return {'estado': 'no_aplica', 'explicacion': 'Este registro no es una respuesta al diagnóstico.'}
+    identifier = record.get('ad_question_id')
+    if not isinstance(identifier, str) or not identifier.strip() or len(identifier) > 10:
+        return {'estado': 'invalida', 'explicacion': 'El identificador está ausente o excede los 10 caracteres.'}
+    question = next((q['pregunta'] for q in call.get('preguntas_arbol', [])
+                     if q.get('id') == identifier), None)
+    base = {'id': identifier, 'pregunta_referencia': question}
+    if question is None:
+        return dict(base, estado='no_verificable', explicacion='El ID no figura en el catálogo disponible para esta llamada; no se afirma que sea inexistente.')
+    payload = record.get('payload')
+    text = payload.get('pregunta_texto') if isinstance(payload, dict) else None
+    exact = isinstance(text, str) and ' '.join(text.casefold().split()) == ' '.join(question.casefold().split())
+    contextual = text is None and any(m['role'] == 'assistant' and question in m['content'] for m in call['historial_previo'])
+    return dict(base, estado='coincide' if exact or contextual else 'no_verificable',
+                verificacion='literal' if exact else 'contextual' if contextual else 'semantica',
+                explicacion='El ID y la pregunta coinciden con el catálogo y el contexto.' if exact or contextual
+                else 'El ID está en el catálogo; falta comprobar que la pregunta guardada conserve su significado.')
 
 
 def prepare_reviews(calls, expected):
@@ -311,6 +334,7 @@ def prepare_reviews(calls, expected):
                      'enviado': deepcopy(payload), 'contenido': 'no_verificable',
                      'explicacion': 'No hay contenido suficiente para verificar.', 'evidencias': [],
                      'clave': f'{kind}:{key}' if isinstance(key, (str, int)) and key else f'sin-clave:{next_id}'}
+            entry['asociacion_pregunta'] = question_association(record, call)
             next_id += 1
             review['registros'].append(entry)
             if kind == 'nivel_madurez':
@@ -368,6 +392,7 @@ def apply_content_judgments(reviews, jobs, judgment):
     source = {job['id']: job for job in jobs}
     for item in items:
         state, explanation = item.get('estado'), item.get('explicacion')
+        evidence_error = None
         job = source[item['id']]
         if 'evidencia_ids' in item:
             catalog = {f['id']: f for f in job['fragmentos']}
@@ -375,6 +400,7 @@ def apply_content_judgments(reviews, jobs, judgment):
             if not isinstance(ids, list) or any(not isinstance(key, str) or key not in catalog for key in ids):
                 state, quotes = 'no_verificable', []
                 explanation = 'El juez seleccionó un fragmento ajeno al historial de este guardado.'
+                evidence_error = explanation
             else:
                 quotes = [deepcopy(catalog[key]) for key in dict.fromkeys(ids)]
         else:
@@ -404,20 +430,34 @@ def apply_content_judgments(reviews, jobs, judgment):
         if not valid or (state in ('correcto', 'inferencia_razonable', 'contradictorio') and not quotes):
             state = 'no_verificable'
             explanation = 'La evidencia no respalda el dato con una cita válida del historial habilitado para este registro.'
+            evidence_error = explanation
         if state == 'inferencia_razonable' and not (
                 record['record_type'] == 'contexto_municipio'
                 and record['payload'].get('key') in ('municipio', 'provincia', 'pais', 'provincia_pais')):
             state = 'no_verificable'
             explanation = 'Este dato requiere respaldo explícito; la política solo admite completar ubicaciones geográficas por inferencia.'
-        by_id[item['id']].update(contenido=state, explicacion=explanation, evidencias=deepcopy(quotes))
+        entry = by_id[item['id']]
+        association = entry['asociacion_pregunta']
+        if association.get('pregunta_referencia') and 'asociacion_pregunta' in item:
+            association_state = item['asociacion_pregunta']
+            association_reason = item.get('explicacion_asociacion')
+            if association_state not in ('coincide', 'no_coincide', 'no_verificable') or not isinstance(association_reason, str) or not association_reason.strip():
+                raise ValueError('La asociación de pregunta devuelta por el juez no es válida.')
+            association['juicio_modelo'] = {'estado': association_state, 'explicacion': association_reason}
+            # Literal ID/question agreement is a fact, not a semantic judgment.
+            if association.get('verificacion') != 'literal':
+                association.update(estado=association_state, explicacion=association_reason)
+        entry.update(contenido=state, explicacion=explanation, evidencias=deepcopy(quotes), error_evidencia=evidence_error)
     return result
 
 
 def record_quality(call, entry):
     if (call['errores_formato'] or call['estado_ejecucion'] == 'error'
-            or entry['contenido'] in ('contradictorio', 'sin_respaldo')):
+            or entry['contenido'] in ('contradictorio', 'sin_respaldo')
+            or entry.get('asociacion_pregunta', {}).get('estado') == 'invalida'):
         return 'error'
-    if call['estado_ejecucion'] != 'confirmado' or entry['contenido'] == 'no_verificable':
+    if (call['estado_ejecucion'] != 'confirmado' or entry['contenido'] == 'no_verificable'
+            or entry.get('asociacion_pregunta', {}).get('estado') in ('no_verificable', 'no_coincide')):
         return 'revisar'
     return 'correcto'
 
@@ -460,15 +500,32 @@ class MemoryReviewService:
 
     def __init__(self, reader, classifier):
         self._reader, self._classifier = reader, classifier
-        self.metadata = dict(classifier.metadata, memory_review_version='memory-calls-v3')
+        self.metadata = dict(classifier.metadata, memory_review_version='memory-calls-v5')
 
     def __call__(self, output, expected):
         evidence = self._reader(output)
         reviews, jobs = prepare_reviews(evidence.calls, expected)
         error = None
+        repairs, repair_error = [], None
         if jobs:
             try:
-                reviews = apply_content_judgments(reviews, jobs, self._classifier(jobs))
+                judgment = self._classifier(jobs)
+                reviews = apply_content_judgments(reviews, jobs, judgment)
+                bad_ids = {entry['id'] for call in reviews for entry in call['registros'] if entry.get('error_evidencia')}
+                if bad_ids and hasattr(self._classifier, 'repair'):
+                    initial = [deepcopy(item) for item in judgment['items'] if item['id'] in bad_ids]
+                    repairs.append({'registros': sorted(bad_ids), 'juicio_inicial': initial})
+                    try:
+                        correction = self._classifier.repair([job for job in jobs if job['id'] in bad_ids], initial)
+                        items = correction.get('items') if isinstance(correction, dict) else None
+                        if (not isinstance(items, list) or len(items) != len(bad_ids)
+                                or any(not isinstance(i, dict) or type(i.get('id')) is not int for i in items)
+                                or {i['id'] for i in items} != bad_ids):
+                            raise ValueError('La corrección debe incluir exactamente los registros con evidencia inválida.')
+                        merged = {'items': [i for i in judgment['items'] if i['id'] not in bad_ids] + items}
+                        reviews = apply_content_judgments(reviews, jobs, merged)
+                    except Exception as exc:
+                        repair_error = type(exc).__name__
             except Exception as exc:
                 error = type(exc).__name__
                 for call in reviews:
@@ -477,12 +534,14 @@ class MemoryReviewService:
                             entry['explicacion'] = 'No se pudo verificar el contenido; se conservan formato y ejecución.'
         result = summarize_reviews(reviews, evidence.complete_events)
         result['error_juez_contenido'] = error
+        result['correcciones_juez_contenido'] = repairs
+        result['error_correccion_contenido'] = repair_error
         return result
 
 
 # Model judges and evaluation orchestration.
 
-EVALUATOR_VERSION = 'education-v9'
+EVALUATOR_VERSION = 'education-v13'
 
 JUDGE_SCHEMA = {
     'type': 'object',
@@ -517,7 +576,50 @@ class ModelJudge:
     def __init__(self, model, instruction: str):
         self._model, self._instruction = model, instruction
         self.metadata = {'judge_model': getattr(model, 'model', 'test'),
-                         'judge_prompt_sha256': hashlib.sha256(instruction.encode()).hexdigest()}
+                         'judge_prompt_sha256': hashlib.sha256(instruction.encode()).hexdigest(),
+                         'semantic_review_version': 'teacher-transfer-v1'}
+
+    def review_semantics(self, output, expected, judgment):
+        """One focused check for a known semantic ambiguity, preserving both judgments."""
+        result = deepcopy(judgment)
+        criteria = {item['id']: item for item in expected['grilla']}
+        fragments = evidence_catalog(output['messages'])
+        requirements = ['Propone evaluar cómo una formación docente se aplica en las prácticas de aula',
+                        'Relaciona esos cambios de prácticas docentes con datos de aprendizaje']
+        for position, item in enumerate(result['items']):
+            criterion = criteria[item['id']]
+            if 'transferencia al aula' not in criterion['texto'].casefold() or not (item['presente'] or item['ambiguo']):
+                continue
+            original = deepcopy(item)
+            schema = deepcopy(JUDGE_SCHEMA)
+            array = schema['properties']['items']
+            array.update(minItems=1, maxItems=1)
+            properties = array['items']['properties']
+            properties['id']['enum'] = [item['id']]
+            properties['evidencia_ids']['items']['enum'] = [f['id'] for f in fragments] or ['sin-fragmentos']
+            properties['requisitos'].update(minItems=2, maxItems=2)
+            properties['requisitos']['items']['properties']['texto']['enum'] = requirements
+            properties['requisitos']['items']['properties']['evidencia_ids']['items']['enum'] = [f['id'] for f in fragments] or ['sin-fragmentos']
+            audit = {'id': item['id'], 'juicio_inicial': original}
+            try:
+                revised = self._model.complete(self._instruction, {
+                    'historial': [dict(m, mensaje_indice=index) for index, m in enumerate(output['messages'])],
+                    'fragmentos': fragments, 'grilla': [{k:criterion[k] for k in ('id','texto','fuente')}],
+                    'revision_semantica': {'requisitos_obligatorios': requirements,
+                        'instruccion': 'Compruebe SOLO este criterio y ambos requisitos. El objeto son las prácticas DOCENTES después de una formación, no el progreso de alumnos en apoyo escolar. No complete requisitos por plausibilidad; si no se propone, use no_ocurre.'}}, schema=schema)
+                checked, errors = validate_criteria(revised, output['messages'], [criterion])
+                candidate = revised['items'][0]
+                if errors or len(candidate.get('requisitos', [])) != 2 or {r['texto'] for r in candidate['requisitos']} != set(requirements):
+                    raise ValueError('La revisión semántica no verificó ambos requisitos con citas válidas.')
+                result['items'][position] = candidate
+                audit['juicio_revisado'] = deepcopy(candidate)
+            except Exception as error:
+                result['items'][position] = dict(original, presente=False, ambiguo=True, evidencia_ids=[],
+                    requisitos=[{'texto': text, 'estado': 'no_determinable', 'evidencia_ids': []} for text in requirements],
+                    explicacion='No se pudo verificar la interpretación del criterio; requiere revisión.')
+                audit['error'] = type(error).__name__
+            result.setdefault('revisiones_semanticas', []).append(audit)
+        return result
 
     def __call__(self, output: dict, expected: dict) -> dict:
         fragments = evidence_catalog(output['messages'])
@@ -539,7 +641,7 @@ class ModelJudge:
             judgment = self._model.complete(self._instruction, dict(payload,
                 correccion={'errores': errors, 'instruccion': 'Corrija los IDs usando solo el catálogo. Si no ocurre, use evidencia_ids=[]. No cambie hechos ni invente citas.'}), schema=schema)
             judgment['correcciones_juez'] = [{'errores': errors, 'juicio_inicial': original}]
-        return judgment
+        return self.review_semantics(output, expected, judgment)
 
 
 class ModelMemoryJudge:
@@ -551,15 +653,27 @@ class ModelMemoryJudge:
                          'memory_prompt_sha256': hashlib.sha256(instruction.encode()).hexdigest()}
 
     def __call__(self, jobs):
+        return self._request(jobs)
+
+    def repair(self, jobs, initial):
+        return self._request(jobs, {'juicio_inicial': initial, 'instruccion':
+            'Corrija una sola vez las referencias inválidas de estos registros. Use únicamente IDs del catálogo de CADA registro y su historial habilitado. Mantenga los hechos; si no encuentra respaldo, marque no_verificable sin inventar citas.'})
+
+    def _request(self, jobs, correction=None):
         schema = {'type': 'object', 'properties': {'items': {'type': 'array', 'items': {
             'type': 'object', 'properties': {
-                'id': {'type': 'integer'},
+                'id': {'type': 'integer', 'enum': [job['id'] for job in jobs]},
                 'estado': {'type': 'string', 'enum': ['correcto', 'inferencia_razonable', 'contradictorio', 'sin_respaldo', 'no_verificable']},
                 'explicacion': {'type': 'string'},
+                'asociacion_pregunta': {'type': 'string', 'enum': ['coincide', 'no_coincide', 'no_verificable', 'no_aplica']},
+                'explicacion_asociacion': {'type': 'string'},
                 'evidencia_ids': {'type': 'array', 'items': {'type': 'string', 'enum': sorted({f['id'] for job in jobs for f in job['fragmentos']}) or ['sin-fragmentos']}},
-            }, 'required': ['id', 'estado', 'explicacion', 'evidencia_ids'],
+            }, 'required': ['id', 'estado', 'explicacion', 'evidencia_ids', 'asociacion_pregunta', 'explicacion_asociacion'],
         }}}, 'required': ['items']}
-        return self._model.complete(self._instruction, {'registros': jobs}, schema=schema)
+        payload = {'registros': jobs}
+        if correction is not None:
+            payload['correccion_evidencia'] = correction
+        return self._model.complete(self._instruction, payload, schema=schema)
 
 
 class EvaluationService:

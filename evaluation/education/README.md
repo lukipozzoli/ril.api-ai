@@ -128,6 +128,15 @@ y se muestra como `Conversación incompleta`. Los experimentos anteriores no se 
 La salida principal muestra «Resultado de evaluación»: puntaje del plan, diagnóstico
 esperado y guardado, y estado de la memoria. Se calcula antes de publicar la salida,
 compartiendo la evaluación con las tres columnas; no duplica llamadas al juez.
+Primero aparece una tabla con los tres resultados, un cuadro por conducta positiva
+del plan (observada, no observada o pendiente) y el cálculo de aciertos menos problemas.
+Se destacan un problema y una conducta faltante para orientar la lectura; las tablas
+posteriores mantienen todos los criterios. Los cuadros cuentan criterios, no expresan
+una nota sobre 10 ni reemplazan el puntaje neto. El plan no recibe una categoría de
+aprobado/reprobado porque los casos no definen un umbral para ello.
+La tabla inicial explica qué significa cada resultado. Cuando un criterio compuesto
+no se cumple por completo, se conserva la explicación original compatible con esa
+decisión y se explicita qué requisito faltó, sin sumar por cumplimientos parciales.
 Phoenix reconoce `messages` para la vista previa: ese campo contiene únicamente el
 resumen del evaluador, separado de la conversación real. El JSON conserva `conversation`
 con todo el historial y los eventos originales, y `evaluations` con los resultados.
@@ -161,6 +170,32 @@ El respaldo conserva `puntaje_normalizado`, los conteos y los criterios original
 de `uso_memoria` con las llamadas y decisiones por registro. No se pierden datos al simplificar
 la vista. Las métricas históricas de experimentos anteriores no se borran; un experimento
 nuevo permite ver solamente la presentación nueva.
+
+Para leer los gráficos de una corrida completa, abra el menú de cada gráfico de
+evaluación y elija `View → Labels`: muestra la distribución de resultados, incluidos
+los pendientes, en lugar de un promedio que los excluye. El denominador es la cantidad
+de anotaciones de esa métrica; compruebe que coincida con las conversaciones esperadas.
+En `Charts` puede ocultar `Run latency` cuando consulte una republicación o reevaluación:
+ese tiempo corresponde a la tarea de reproducción, no al tiempo original de RIL.
+`Show deltas vs. base` solo aporta información cuando se comparan experimentos.
+Estos controles pertenecen a Phoenix y pueden restablecerse al recargar la página;
+el evaluador no modifica la aplicación ni la base de datos de Phoenix para imponerlos.
+Para comparar municipios y repeticiones, consulte las filas de casos y navegue entre
+sus ejecuciones: un promedio global no explica en qué conversaciones hubo fallos.
+
+Las corridas nuevas y `--replay-experiment` también generan `report.html` dentro de
+la carpeta de respaldo e imprimen su ruta en la terminal. Abra ese archivo en un
+navegador: funciona sin servidor adicional, instalaciones ni conexión a Internet.
+Muestra cantidades por resultado sobre todas las conversaciones registradas,
+incluyendo pendientes y fallos; no presenta promedios que los excluyan ni transforma
+resultados sin puntaje en cero. Advierte si faltan ejecuciones respecto de las esperadas.
+La tabla compara municipios y repeticiones, permite buscar sin distinguir tildes y
+abrir motivos, criterios y evidencias por conversación. Los estados tienen texto,
+además de color. Incluye un enlace al experimento de Phoenix y a los respaldos disponibles.
+Este informe evita que los JSON del caso y la referencia ocupen la vista de comparación;
+Phoenix conserva su interfaz nativa y todo el detalle original. Generarlo no llama
+a RIL ni a Gemini y no cambia las evaluaciones. `--reevaluate-experiment`, que actualiza
+anotaciones del experimento original, no regenera las salidas ni este informe.
 
 Por ejemplo: cinco positivos y dos negativos producen `puntaje_neto=3` y
 `puntaje_normalizado=3/14`. Un positivo presente aporta +1; un negativo presente aporta −1;
@@ -396,6 +431,21 @@ La revisión del equipo de Educación sigue pendiente según el documento origin
 
 ## Reevaluar sin repetir conversaciones
 
+Para comparar un evaluador nuevo con el anterior, cree otro experimento reutilizando
+exactamente las conversaciones guardadas y las referencias actuales de los archivos:
+
+```sh
+.venv/bin/python run.py --replay-experiment ID_ORIGINAL --experiment-name education-calibracion-v2 --verbose
+```
+
+`--replay-experiment` conserva el experimento anterior y genera resúmenes y tablas nuevos.
+Verifica que las fichas coincidan con las del dataset original, mantiene los IDs y el orden
+de cada repetición, e infiere la cantidad de conversaciones por caso. No ejecuta RIL ni el
+simulador. Registra el experimento y versión de dataset de origen, copia las conversaciones
+en `results/replay-*/conversations.jsonl`, y guarda las evaluaciones nuevas junto con las
+referencias originales y actuales. Requiere las mismas fichas y la misma cantidad de
+repeticiones para todos los casos; no rellena conversaciones faltantes.
+
 Detenga o espere a que termine la corrida anterior antes de reevaluar el mismo experimento.
 Para ejecutar solamente el juez sobre las conversaciones guardadas en Phoenix:
 
@@ -415,6 +465,33 @@ con el que se generaron las conversaciones antiguas; no compare como equivalente
 de 11 turnos con corridas que incluyeron la pregunta explícita de madurez.
 El respaldo de reevaluación identifica el juez y prompt utilizados; los metadatos originales
 del experimento siguen describiendo su ejecución original.
+
+Los nueve casos definen ahora `tema_madurez` explícitamente. Sus niveles originales y
+los 126 criterios se conservan. `nota_madurez` permite explicar límites de la referencia:
+San Justo no explicita todos los requisitos avanzados del árbol, y los casos laborales
+comparan P32; un diagnóstico de P36/P37 se muestra por separado y no se convierte en P32.
+Estas notas no validan las referencias en nombre de RIL ni eligen el tema según el nivel
+que haya guardado el agente. Las comparaciones con esas referencias requieren revisión
+del equipo de Educación antes de usarse como una medida definitiva de precisión.
+
+La revisión de memoria informa por separado el contenido, la asociación con la pregunta,
+el formato y la confirmación de la herramienta. Que un ID falte en el catálogo consultado
+significa asociación no verificable; no prueba que el dato sea falso. Si el ID está presente,
+el juez revisa su relación semántica con la pregunta guardada. Los IDs demasiado largos
+y los errores de guardado conservan su error aunque el texto sea fiel. Una posible
+diferencia semántica entre la pregunta general y una repregunta queda por revisar;
+no basta ese juicio del modelo para declarar incorrecto un dato respaldado. Una
+coincidencia literal de ID y pregunta del catálogo prevalece sobre la interpretación
+del modelo, cuyo juicio también se conserva para auditoría.
+Las citas inválidas del juez tienen una única corrección sobre los registros afectados:
+se conserva el juicio inicial y, si la corrección falla, siguen sin verificar; los demás
+datos ya comprobados se mantienen. Esto no reintenta ni modifica guardados de RIL.
+Los criterios sobre transferencia al aula que el juez marque presentes o ambiguos
+tienen una única revisión focalizada: debe verificar la aplicación de formación docente
+en las prácticas y su vínculo con aprendizajes. Conserva el juicio inicial y el revisado
+en `revisiones_semanticas`. No sustituye ese concepto por seguimiento de alumnos. Si la
+revisión no aporta ambos requisitos y citas válidas, queda pendiente en vez de asignarle
+un puntaje sin respaldo. Esta comprobación puede agregar una llamada al juez.
 
 ## Servicios remotos y otras parejas de casos
 

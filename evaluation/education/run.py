@@ -11,6 +11,8 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError
@@ -25,7 +27,7 @@ if __package__:
         EvaluationService, ModelJudge, ModelMemoryJudge, MemoryReviewService,
     )
     from .phoenix_reporting import create_evaluators as build_phoenix_evaluators
-    from .phoenix_reporting import PRESENTATION_VERSION, conversation_output, summary_output
+    from .phoenix_reporting import PRESENTATION_VERSION, conversation_output, summary_output, write_run_report
 else:
     from adk_events import public_reply, read_memory_evidence
     from evaluation import (
@@ -34,7 +36,7 @@ else:
         EvaluationService, ModelJudge, ModelMemoryJudge, MemoryReviewService,
     )
     from phoenix_reporting import create_evaluators as build_phoenix_evaluators
-    from phoenix_reporting import PRESENTATION_VERSION, conversation_output, summary_output
+    from phoenix_reporting import PRESENTATION_VERSION, conversation_output, summary_output, write_run_report
 
 HERE = Path(__file__).resolve().parent
 FINAL_PROMPTS = ('dame un plan',)
@@ -80,10 +82,12 @@ def load_cases(simulation_path, evaluation_path):
             raise ValueError(f'{case["id"]}: población inválida')
         ref = expected[case['id']]
         required = {'id', 'nivel_real', 'tamano', 'grilla'}
-        if not required <= set(ref) or set(ref) - required - {'tema_madurez'}:
+        if not required <= set(ref) or set(ref) - required - {'tema_madurez', 'nota_madurez'}:
             raise ValueError(f'{case["id"]}: referencia de evaluación inválida')
         if 'tema_madurez' in ref and (not isinstance(ref['tema_madurez'], str) or not ref['tema_madurez'].strip()):
             raise ValueError(f'{case["id"]}: tema de madurez inválido')
+        if 'nota_madurez' in ref and (not isinstance(ref['nota_madurez'], str) or not ref['nota_madurez'].strip()):
+            raise ValueError(f'{case["id"]}: nota de madurez inválida')
         ref['tema_madurez'] = resolve_maturity_topic(case['problema'], ref.get('tema_madurez'))
         if ref['nivel_real'] not in LEVELS or ref['tamano'] not in SIZES:
             raise ValueError(f'{case["id"]}: nivel o tamaño inválido')
@@ -437,6 +441,57 @@ def reevaluate_experiment(client, experiment_id, judge):
     return result
 
 
+class ReplaySimulator:
+    """Reuse each original conversation exactly once, without contacting RIL."""
+
+    def __init__(self, experiment, examples, inputs, store, *, verbose=False):
+        self.store, self.verbose = store, verbose
+        expected = {case['id']: case for case in inputs}
+        self.inputs = deepcopy(expected)
+        source_examples = {str(key): example for example in examples
+                           for key in (example['id'], example.get('node_id')) if key is not None}
+        grouped, seen = {}, set()
+        for task in experiment['task_runs']:
+            output = conversation_output(task.get('output'))
+            if task.get('error') or not isinstance(output, dict) or output.get('status') not in ('completed', 'failed'):
+                raise ValueError('El experimento contiene ejecuciones sin una conversación verificable.')
+            case_id = output.get('caso_id')
+            example = source_examples.get(str(task['dataset_example_id']))
+            if case_id not in expected or example is None or example['input'] != expected[case_id]:
+                raise ValueError('Las fichas actuales no coinciden con las originales; no se reinterpreta otra conversación como el mismo caso.')
+            identifier = output.get('run_id')
+            if not isinstance(identifier, str) or identifier in seen:
+                raise ValueError('Las conversaciones originales deben tener identificadores únicos.')
+            seen.add(identifier)
+            grouped.setdefault(case_id, []).append((task['repetition_number'], deepcopy(output)))
+        if set(grouped) != set(expected) or len({len(runs) for runs in grouped.values()}) != 1:
+            raise ValueError('Se requiere la misma cantidad de conversaciones originales para todos los casos.')
+        for runs in grouped.values():
+            if len({number for number, _ in runs}) != len(runs):
+                raise ValueError('Hay repeticiones duplicadas en el experimento original.')
+        self.repetitions = len(next(iter(grouped.values())))
+        self.outputs = {case: deque(output for _, output in sorted(runs, key=lambda item: item[0]))
+                        for case, runs in grouped.items()}
+        original = experiment.get('experiment_metadata') or {}
+        keys = ('app_name', 'intercambios', 'ril_agent_version', 'ril_version_source', 'protocol_version',
+                'simulator_model', 'simulation_prompt_sha256', 'simulator_fidelity_checked', 'simulation_check_prompt_sha256')
+        self.metadata = {key: original[key] for key in keys if key in original}
+        self.metadata.update(conversation_source='phoenix_replay', source_experiment_id=experiment['experiment_id'],
+                             source_dataset_version_id=experiment['dataset_version_id'])
+
+    def __call__(self, input):
+        if input != self.inputs.get(input.get('id')):
+            raise ValueError('La ficha de replay cambió después de validar el experimento original.')
+        queue = self.outputs.get(input['id'])
+        if not queue:
+            raise ValueError('No quedan conversaciones originales para este caso; no se repiten ni generan otras.')
+        output = queue.popleft()
+        if self.verbose:
+            print(f"[{input['id']}] Reevaluando conversación guardada {output['run_id']}.", flush=True)
+        self.store.append(output)
+        return output
+
+
 def run_phoenix(client, inputs, references, simulator, judge, repetitions, experiment_name, dataset_name):
     """Client injection also permits integration-contract tests without credentials."""
     payload = [{'input': case, 'output': references[case['id']]} for case in inputs]
@@ -497,12 +552,14 @@ def main(argv=None):
     parser.add_argument('--no-judge', action='store_true', help='Solo generar conversaciones')
     parser.add_argument('--ril-version', help='Versión declarada del agente remoto; también RIL_AGENT_VERSION. No se verifica por ADK.')
     parser.add_argument('--verbose', action='store_true', help='Muestra cada mensaje público, respuesta y corrección en la terminal')
-    parser.add_argument('--reevaluate-experiment', help='ID de Phoenix: evalúa conversaciones existentes sin ejecutar RIL')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--reevaluate-experiment', help='Actualiza métricas del experimento original, con sus referencias originales')
+    mode.add_argument('--replay-experiment', help='Nuevo experimento con las mismas conversaciones y las referencias actuales; no llama a RIL')
     parser.add_argument('--experiment-name', default='education-simulation')
     parser.add_argument('--output-dir', type=Path, default=HERE / 'results')
     args = parser.parse_args(argv)
     load_env(args.env_file)
-    if args.reevaluate_experiment and (args.no_judge or args.validate or args.case):
+    if (args.reevaluate_experiment or args.replay_experiment) and (args.no_judge or args.validate or args.case):
         parser.error('La reevaluación no admite --no-judge, --validate ni --case; utiliza el experimento original completo')
     if args.reevaluate_experiment:
         from phoenix.client import Client
@@ -533,6 +590,35 @@ def main(argv=None):
         criteria_count = sum(len(references[case['id']]['grilla']) for case in inputs)
         print(f'OK: {len(inputs)} casos; {criteria_count} criterios en total; sin etiquetas de evaluación en simulación.')
         return 0
+    if args.replay_experiment:
+        from phoenix.client import Client
+        endpoint = os.getenv('PHOENIX_ENDPOINT', 'http://localhost:6006')
+        client = Client(base_url=endpoint, api_key=os.getenv('PHOENIX_API_KEY') or None)
+        source = client.experiments.get_experiment(experiment_id=args.replay_experiment)
+        dataset = client.datasets.get_dataset(dataset={'id': source['dataset_id']}, version_id=source['dataset_version_id'])
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S') + '-' + uuid.uuid4().hex[:8]
+        output_dir = args.output_dir / ('replay-' + stamp)
+        replay = ReplaySimulator(source, dataset.examples, inputs,
+                                 TranscriptStore(output_dir / 'conversations.jsonl'), verbose=args.verbose)
+        if args.repetitions not in (1, replay.repetitions):
+            parser.error('Las repeticiones de replay se toman del experimento original.')
+        judge_store = TranscriptStore(output_dir / 'evaluations.jsonl')
+        judge = Judge(GeminiModel(os.getenv('JUDGE_MODEL', 'gemini-2.5-flash')), judge_store)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / 'source-experiment.json').write_text(json.dumps({
+            **replay.metadata, 'original_references': {example['input']['id']: example['output'] for example in dataset.examples},
+            'current_references': references}, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(f'Reevaluación comparativa: {len(inputs)} casos, {replay.repetitions} conversaciones originales por caso. Respaldo: {output_dir}', flush=True)
+        result = run_phoenix(client, inputs, references, replay, judge, replay.repetitions, args.experiment_name, 'ril-education')
+        report_path = write_run_report(result, output_dir, {case['id']: case['municipio'] for case in inputs},
+                                       endpoint, expected_count=len(inputs) * replay.repetitions)
+        print(f'Informe visual: {report_path.resolve()}', flush=True)
+        print(f'Nuevo experimento: {result.get("experiment_id") or result.get("id")}. Respaldo: {output_dir}', flush=True)
+        records = read_records(output_dir / 'conversations.jsonl')
+        evaluations = read_records(judge_store.path)
+        return 0 if (len(records) == len(inputs) * replay.repetitions
+                     and all(r['status'] == 'completed' for r in records)
+                     and {r['run_id'] for r in records} == {r['run_id'] for r in evaluations if r['status'] == 'completed'}) else 1
     from phoenix.client import Client
     endpoint = os.getenv('PHOENIX_ENDPOINT', 'http://localhost:6006')
     client = Client(base_url=endpoint, api_key=os.getenv('PHOENIX_API_KEY') or None)
@@ -554,6 +640,9 @@ def main(argv=None):
     print(f'RIL (versión declarada): {ril.agent_version}. Respaldo: {output_dir}', flush=True)
     experiment = run_phoenix(client, inputs, references, simulator, judge, args.repetitions,
                              args.experiment_name, 'ril-education')
+    report_path = write_run_report(experiment, output_dir, {case['id']: case['municipio'] for case in inputs},
+                                   endpoint, expected_count=len(inputs) * args.repetitions)
+    print(f'Informe visual: {report_path.resolve()}', flush=True)
     print(f'Experimento registrado en {endpoint}; respaldo: {output_dir}')
     if isinstance(experiment, dict):
         experiment_id = experiment.get('id') or experiment.get('experiment_id')

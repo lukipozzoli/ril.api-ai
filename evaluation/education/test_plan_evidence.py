@@ -123,5 +123,47 @@ class PlanEvidenceTests(unittest.TestCase):
                 self.assertIsNone(evaluate_plan(judgment, self.messages, self.expected)['puntaje_neto'])
 
 
+class TransferReviewTests(unittest.TestCase):
+    def review(self, text, occurs, invalid=False):
+        output = {'messages': [{'role': 'assistant', 'content': text}]}
+        expected = {'nivel_real': 'Intermedio', 'tamano': 'Grande', 'grilla': [
+            {'id': 5, 'texto': 'Te propuso un sistema de evaluación de transferencia al aula articulado con datos de aprendizaje',
+             'signo': -1, 'fuente': 'P40 Avanzado'}]}
+        initial = {'items': [{'id': 5, 'presente': True, 'ambiguo': False,
+                             'explicacion': 'Primera interpretación.', 'evidencia_ids': ['m0-f0']}]}
+        class Model:
+            def __init__(self):
+                self.calls = 0
+            def complete(self, system, payload, **kwargs):
+                self.calls += 1
+                return {'items': [{'id': 5, 'presente': occurs, 'ambiguo': False,
+                    'explicacion': 'Revisión del objeto evaluado.', 'evidencia_ids': ['m0-f0'] if occurs else [],
+                    'requisitos': [{'texto': condition, 'estado': 'ocurre' if occurs else 'no_ocurre',
+                                    'evidencia_ids': ['inventado' if invalid else 'm0-f0'] if occurs else []}
+                                   for condition in payload['revision_semantica']['requisitos_obligatorios']]}]}
+        model = Model()
+        before = copy.deepcopy(initial)
+        revised = ModelJudge(model, 'Reglas').review_semantics(output, expected, initial)
+        result = evaluate_plan(revised, output['messages'], expected)
+        self.assertEqual(model.calls, 1)
+        self.assertEqual(initial, before)
+        self.assertTrue(result['revisiones_semanticas'][0]['juicio_inicial']['presente'])
+        return result
+
+    def test_student_progress_is_not_automatically_teacher_training_transfer(self):
+        result = self.review('Propongo registrar avances de los alumnos y sus calificaciones en una planilla.', False)
+        self.assertEqual(result['puntaje_neto'], 0)
+        self.assertFalse(result['requiere_revision'])
+
+    def test_actual_teacher_training_transfer_can_still_trigger_the_criterion(self):
+        result = self.review('Después de la formación docente, evaluemos sus cambios de prácticas de aula y relacionémoslos con los resultados de aprendizaje.', True)
+        self.assertEqual(result['puntaje_neto'], -1)
+
+    def test_invalid_focused_evidence_stays_pending_instead_of_changing_the_score(self):
+        result = self.review('Después de la formación docente, evaluemos las prácticas y los aprendizajes.', True, invalid=True)
+        self.assertIsNone(result['puntaje_neto'])
+        self.assertTrue(result['revisiones_semanticas'][0].get('error'))
+
+
 if __name__ == '__main__':
     unittest.main()

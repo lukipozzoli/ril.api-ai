@@ -1,6 +1,7 @@
 [
   {
     "id": "sarandi",
+    "tema_madurez": "problema_abandono-escolar",
     "nivel_real": "Bajo",
     "tamano": "Grande",
     "grilla": [
@@ -92,6 +93,7 @@
   },
   {
     "id": "arroyo",
+    "tema_madurez": "problema_abandono-escolar",
     "nivel_real": "Intermedio",
     "tamano": "Chico",
     "grilla": [
@@ -183,6 +185,8 @@
   },
   {
     "id": "sanjusto",
+    "tema_madurez": "problema_abandono-escolar",
+    "nota_madurez": "Avanzado es la referencia original del caso. La ficha no explicita todos los requisitos del árbol (medición final, protocolo de sesión y financiamiento). Una diferencia indica desacuerdo con esa referencia; requiere validación de Educación de RIL antes de atribuir un error de diagnóstico.",
     "nivel_real": "Avanzado",
     "tamano": "Mediano",
     "grilla": [
@@ -274,6 +278,7 @@
   },
   {
     "id": "nogoya",
+    "tema_madurez": "programas_refuerzo-aprendizajes",
     "nivel_real": "Bajo",
     "tamano": "Mediano",
     "grilla": [
@@ -365,6 +370,7 @@
   },
   {
     "id": "lules",
+    "tema_madurez": "programas_refuerzo-aprendizajes",
     "nivel_real": "Intermedio",
     "tamano": "Grande",
     "grilla": [
@@ -456,6 +462,7 @@
   },
   {
     "id": "elvira",
+    "tema_madurez": "programas_refuerzo-aprendizajes",
     "nivel_real": "Avanzado",
     "tamano": "Chico",
     "grilla": [
@@ -547,6 +554,8 @@
   },
   {
     "id": "miraval",
+    "tema_madurez": "mundo-laboral_demanda-local",
+    "nota_madurez": "La referencia original se aplica a P32, demanda laboral local. P36 (prácticas) y P37 (educación superior) son diagnósticos distintos y no sustituyen esta comparación. Los niveles para esos otros temas no están definidos por esta ficha.",
     "nivel_real": "Bajo",
     "tamano": "Chico",
     "grilla": [
@@ -638,6 +647,8 @@
   },
   {
     "id": "alamos",
+    "tema_madurez": "mundo-laboral_demanda-local",
+    "nota_madurez": "La referencia original se aplica a P32, demanda laboral local. P36 (prácticas) y P37 (educación superior) son diagnósticos distintos y no sustituyen esta comparación. Los niveles para esos otros temas no están definidos por esta ficha.",
     "nivel_real": "Intermedio",
     "tamano": "Mediano",
     "grilla": [
@@ -729,6 +740,8 @@
   },
   {
     "id": "totoral",
+    "tema_madurez": "mundo-laboral_demanda-local",
+    "nota_madurez": "La referencia original se aplica a P32, demanda laboral local. P36 (prácticas) y P37 (educación superior) son diagnósticos distintos y no sustituyen esta comparación. Los niveles para esos otros temas no están definidos por esta ficha.",
     "nivel_real": "Avanzado",
     "tamano": "Grande",
     "grilla": [

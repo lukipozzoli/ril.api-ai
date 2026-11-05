@@ -9,7 +9,8 @@ from unittest.mock import patch
 import run
 from adk_events import read_memory_evidence
 from evaluation import evaluate_plan, evaluate_maturity, EvaluationService
-from phoenix_reporting import create_evaluators as build_phoenix_evaluators, assessment_details
+from phoenix_reporting import (create_evaluators as build_phoenix_evaluators, assessment_details,
+                               criterion_explanation, write_run_report)
 
 
 class MemoryStore:
@@ -420,6 +421,43 @@ class EvaluationTests(unittest.TestCase):
         self.assertIs(kwargs['experiment'], original)
         self.assertEqual(kwargs['retries'], 0)
         self.assertEqual(set(kwargs['evaluators']), {'Calidad de las recomendaciones', 'Diagnóstico guardado', 'Datos guardados correctamente'})
+
+    def test_replay_reuses_each_original_conversation_once_in_repetition_order(self):
+        raw = run.Simulator(FakeRIL(), FakeModel(), MemoryStore(), exchanges=1)(self.case)
+        second = dict(copy.deepcopy(raw), run_id='second-original')
+        experiment = {'experiment_id': 'source', 'dataset_version_id': 'version', 'experiment_metadata': {},
+            'task_runs': [{'dataset_example_id': 'example', 'repetition_number': 2, 'output': second, 'error': None},
+                          {'dataset_example_id': 'example', 'repetition_number': 1, 'output': raw, 'error': None}]}
+        before = copy.deepcopy(experiment)
+        store = MemoryStore()
+        replay = run.ReplaySimulator(experiment, [{'id': 'example', 'input': self.case}], [self.case], store)
+        self.assertEqual(replay.repetitions, 2)
+        self.assertEqual(replay(self.case), raw)
+        self.assertEqual(replay(self.case), second)
+        self.assertEqual(len(store.records), 2)
+        with self.assertRaises(ValueError):
+            replay(self.case)
+        self.assertEqual(experiment, before)
+        self.assertEqual(replay.metadata['source_experiment_id'], 'source')
+
+    def test_replay_rejects_changed_facts_before_publishing_a_comparison(self):
+        raw = run.Simulator(FakeRIL(), FakeModel(), MemoryStore(), exchanges=1)(self.case)
+        source = {'experiment_id': 'source', 'dataset_version_id': 'version', 'task_runs': [
+            {'dataset_example_id': 'example', 'repetition_number': 1, 'output': raw, 'error': None}]}
+        changed = dict(self.case, municipio='Otro municipio')
+        with self.assertRaises(ValueError):
+            run.ReplaySimulator(source, [{'id': 'example', 'input': self.case}], [changed], MemoryStore())
+        replay = run.ReplaySimulator(source, [{'id': 'example', 'input': self.case}], [self.case], MemoryStore())
+        with self.assertRaises(ValueError):
+            replay(changed)
+
+    def test_all_reference_topics_are_explicit_and_caveats_do_not_change_levels(self):
+        references = json.loads((run.HERE/'cases/evaluation.json').read_text(encoding='utf-8'))
+        self.assertTrue(all('tema_madurez' in ref for ref in references))
+        expected_levels = ['Bajo', 'Intermedio', 'Avanzado'] * 3
+        self.assertEqual([r['nivel_real'] for r in references], expected_levels)
+        self.assertIn('validación', self.references['sanjusto']['nota_madurez'])
+        self.assertIn('P37', self.references['alamos']['nota_madurez'])
 
     def test_phoenix_runs_repetitions_with_input_and_reference_separated(self):
         class Datasets:
@@ -1205,6 +1243,66 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(json.loads(captured[0].data), {'state': {}})
         self.assertEqual(captured[1].full_url, 'http://ril:8090/api/run')
         self.assertEqual(json.loads(captured[1].data)['newMessage'], {'role': 'user', 'parts': [{'text': 'hola'}]})
+
+
+class ReportPresentationTests(unittest.TestCase):
+    def test_partial_match_does_not_reuse_a_judges_false_claim_of_full_compliance(self):
+        item = {'texto': 'Preguntó por el equipo y de cuánta gente', 'ambiguo': False,
+                'explicacion': 'No se observó: Y de cuánta gente.',
+                'marcado_original': {'presente': True, 'ambiguo': False, 'explicacion': 'Cumplió todo.'},
+                'requisitos': [{'texto': 'Preguntó por el equipo', 'estado': 'ocurre'},
+                               {'texto': 'Y de cuánta gente', 'estado': 'no_ocurre'}]}
+        before = copy.deepcopy(item)
+        reason = criterion_explanation(item)
+        self.assertIn('solo parte', reason)
+        self.assertIn('Preguntar cuántas personas integran el equipo', reason)
+        self.assertNotIn('Cumplió todo', reason)
+        self.assertNotIn('Y de cuánta gente', reason)
+        self.assertEqual(item, before)
+        item['marcado_original'].update(presente=False, explicacion='Preguntó por el equipo, pero no por su cantidad de integrantes.')
+        self.assertIn(item['marcado_original']['explicacion'], criterion_explanation(item))
+
+    def test_global_report_includes_zero_unscored_and_failed_runs_without_mutating_them(self):
+        names = ('Calidad de las recomendaciones', 'Diagnóstico guardado', 'Datos guardados correctamente')
+        tasks = []
+        for index, (label, score, status) in enumerate([
+                ('Cero puntos', 0, 'completed'), ('Necesita revisión', None, 'completed'),
+                ('Fallo técnico', None, 'failed')]):
+            metrics = {name: {'label': label, 'explanation': 'Revisión del caso.'} for name in names}
+            if score is not None:
+                for metric in metrics.values():
+                    metric['score'] = score
+            tasks.append({'repetition_number': index + 1, 'output': run.summary_output(
+                {'run_id': str(index), 'caso_id': 'repetido', 'status': status}, metrics, 'Municipio A')})
+        experiment = {'task_runs': tasks, 'dataset_id': 'dataset', 'experiment_id': 'experiment'}
+        before = copy.deepcopy(experiment)
+        with tempfile.TemporaryDirectory() as directory:
+            document = write_run_report(experiment, directory).read_text(encoding='utf-8')
+            incomplete = write_run_report(experiment, directory, expected_count=4).read_text(encoding='utf-8')
+        self.assertIn('<strong>3</strong> conversaciones registradas', document)
+        self.assertIn('<strong>1</strong> casos distintos', document)
+        self.assertIn('<strong>2 de 3</strong> conversaciones completas', document)
+        for label in ('Cero puntos', 'Necesita revisión', 'Fallo técnico'):
+            self.assertIn(f'{label}</span><strong>1 de 3</strong>', document)
+        self.assertEqual(document.count('class="case-row"'), 3)
+        self.assertIn('3 registradas, 4 esperadas', incomplete)
+        self.assertIn('<strong>2 de 4</strong> conversaciones completas', incomplete)
+        self.assertEqual(experiment, before)
+
+    def test_report_escapes_source_html_and_handles_missing_results(self):
+        attack = '<img src=x onerror=alert(1)>'
+        experiment = {'name': attack, 'task_runs': [{'error': attack, 'output': {
+            'status': 'failed', 'caso_id': 'case'}}]}
+        with tempfile.TemporaryDirectory() as directory:
+            document = write_run_report(experiment, directory, {'case': attack}).read_text(encoding='utf-8')
+            empty = write_run_report({'task_runs': []}, directory).read_text(encoding='utf-8')
+            with self.assertRaises(ValueError):
+                write_run_report(experiment, directory, endpoint='javascript:alert(1)')
+        self.assertNotIn('<img', document)
+        self.assertIn('&lt;img', document)
+        self.assertIn('Sin evaluación', document)
+        self.assertIn('<strong>0 de 1</strong> conversaciones completas', document)
+        self.assertIn('<strong>0</strong> conversaciones registradas', empty)
 
 
 if __name__ == '__main__':
