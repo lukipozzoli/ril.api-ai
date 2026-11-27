@@ -184,8 +184,12 @@ Para comparar municipios y repeticiones, consulte las filas de casos y navegue e
 sus ejecuciones: un promedio global no explica en qué conversaciones hubo fallos.
 
 Las corridas nuevas y `--replay-experiment` también generan `report.html` dentro de
-la carpeta de respaldo e imprimen su ruta en la terminal. Abra ese archivo en un
-navegador: funciona sin servidor adicional, instalaciones ni conexión a Internet.
+la carpeta de respaldo e imprimen su ruta en la terminal. Al generarlo, intentan
+abrirlo automáticamente en el navegador predeterminado. En Windows se usa el navegador
+asociado a enlaces web, aunque los archivos HTML estén asociados a otro programa.
+Si no se puede abrir, se muestra un aviso y se conservan los resultados.
+Use `--no-open-report` para desactivar la apertura en servidores o ejecuciones automáticas.
+El informe funciona sin servidor adicional, instalaciones ni conexión a Internet.
 Muestra cantidades por resultado sobre todas las conversaciones registradas,
 incluyendo pendientes y fallos; no presenta promedios que los excluyan ni transforma
 resultados sin puntaje en cero. Advierte si faltan ejecuciones respecto de las esperadas.

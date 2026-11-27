@@ -7,10 +7,12 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
 import uuid
+import webbrowser
 from collections import deque
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -661,6 +663,55 @@ def publish_execution_summary(experiment, directory, endpoint):
         print(f'No se pudo registrar el tiempo total en Phoenix ({type(exc).__name__}); se conserva en {path}.', file=sys.stderr)
 
 
+def open_report_browser(uri):
+    if sys.platform != 'win32':
+        return webbrowser.open(uri, new=2)
+    # Windows associates HTML files independently from its default web browser.
+    import ctypes
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                        r'Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice') as key:
+        browser_id = winreg.QueryValueEx(key, 'ProgId')[0]
+    with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, browser_id + r'\shell\open\command') as key:
+        command = winreg.QueryValueEx(key, '')[0]
+    split_command = ctypes.windll.shell32.CommandLineToArgvW
+    split_command.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+    split_command.restype = ctypes.POINTER(ctypes.c_wchar_p)
+    count = ctypes.c_int()
+    argv = split_command(os.path.expandvars(command), ctypes.byref(count))
+    if not argv:
+        return False
+    try:
+        args = [argv[index] for index in range(count.value)]
+    finally:
+        free = ctypes.windll.kernel32.LocalFree
+        free.argtypes = [ctypes.c_void_p]
+        free.restype = ctypes.c_void_p
+        free(ctypes.cast(argv, ctypes.c_void_p))
+    placeholders = ('%1', '%L', '%l', '%u', '%U')
+    if not args or not any(marker in arg for arg in args[1:] for marker in placeholders):
+        return False
+    for marker in placeholders:
+        args = [arg.replace(marker, uri) for arg in args]
+    subprocess.Popen(args)  # Argument list only: never execute a shell command.
+    return True
+
+
+def show_report(report_path, *, open_browser=True):
+    """Open HTML through the default browser, without relying on file associations."""
+    report_path = Path(report_path).resolve()
+    print(f'Informe visual: {report_path}', flush=True)
+    if not open_browser:
+        return
+    try:
+        opened = open_report_browser(report_path.as_uri())
+    except Exception:
+        opened = False
+    if not opened:
+        print('No se pudo abrir el navegador. Abra la ruta del informe manualmente en su navegador.',
+              file=sys.stderr, flush=True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--env-file', type=Path, default=HERE / '.env.example')
@@ -678,6 +729,8 @@ def main(argv=None):
     mode.add_argument('--replay-experiment', help='Nuevo experimento con las mismas conversaciones y las referencias actuales; no llama a RIL')
     parser.add_argument('--experiment-name', default='education-simulation')
     parser.add_argument('--output-dir', type=Path, default=HERE / 'results')
+    parser.add_argument('--no-open-report', action='store_true',
+                        help='No abre el informe HTML en el navegador al terminar (servidores o ejecución automática)')
     args = parser.parse_args(argv)
     load_env(args.env_file)
     if (args.reevaluate_experiment or args.replay_experiment) and (args.no_judge or args.validate or args.case):
@@ -734,7 +787,7 @@ def main(argv=None):
         publish_execution_summary(result, output_dir, endpoint)
         report_path = write_run_report(result, output_dir, {case['id']: case['municipio'] for case in inputs},
                                        endpoint, expected_count=len(inputs) * replay.repetitions)
-        print(f'Informe visual: {report_path.resolve()}', flush=True)
+        show_report(report_path, open_browser=not args.no_open_report)
         print(f'Nuevo experimento: {result.get("experiment_id") or result.get("id")}. Respaldo: {output_dir}', flush=True)
         records = read_records(output_dir / 'conversations.jsonl')
         evaluations = read_records(judge_store.path)
@@ -765,7 +818,7 @@ def main(argv=None):
     publish_execution_summary(experiment, output_dir, endpoint)
     report_path = write_run_report(experiment, output_dir, {case['id']: case['municipio'] for case in inputs},
                                    endpoint, expected_count=len(inputs) * args.repetitions)
-    print(f'Informe visual: {report_path.resolve()}', flush=True)
+    show_report(report_path, open_browser=not args.no_open_report)
     print(f'Experimento registrado en {endpoint}; respaldo: {output_dir}')
     if isinstance(experiment, dict):
         experiment_id = experiment.get('id') or experiment.get('experiment_id')

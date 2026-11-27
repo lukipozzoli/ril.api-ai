@@ -13,6 +13,31 @@ from phoenix_reporting import (create_evaluators as build_phoenix_evaluators, as
                                criterion_explanation, write_run_report)
 
 
+class ReportBrowserTests(unittest.TestCase):
+    def test_report_uses_encoded_absolute_file_uri(self):
+        path = Path('results/report with spaces.html')
+        with patch.object(run, 'open_report_browser', return_value=True) as browser:
+            run.show_report(path)
+        browser.assert_called_once_with(path.resolve().as_uri())
+
+    def test_automatic_open_can_be_disabled(self):
+        with patch.object(run, 'open_report_browser') as browser:
+            run.show_report(Path('report.html'), open_browser=False)
+        browser.assert_not_called()
+
+    def test_browser_failure_only_warns(self):
+        for result in (False, OSError('No browser available')):
+            with self.subTest(result=result), patch.object(run, 'open_report_browser') as browser:
+                if isinstance(result, Exception):
+                    browser.side_effect = result
+                else:
+                    browser.return_value = result
+                with patch.object(run, 'print') as output:
+                    run.show_report(Path('report.html'))
+                self.assertTrue(any(call.kwargs.get('file') is run.sys.stderr
+                                    for call in output.call_args_list))
+
+
 class MemoryStore:
     def __init__(self):
         self.records = []
