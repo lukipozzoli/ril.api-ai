@@ -6,10 +6,70 @@ y las evaluaciones. No requiere suscripción de Arize. Las llamadas a los modelo
 utilizan las credenciales y condiciones del proyecto configurado.
 
 El circuito es: caso de prueba → conversación con RIL → evaluación del plan y la memoria
-→ resultados en Phoenix. Para usarlo, siga preparación y ejecución; el mapa de archivos
-queda al final para quienes necesiten modificarlo.
+→ resultados en Phoenix. Empiece por el inicio rápido; las reglas de evaluación y
+las comprobaciones de evidencia se explican al final.
 
-## Preparación
+## Inicio rápido
+
+Necesita Python 3.10–3.14, acceso a los modelos de Google, un sandbox ADK de RIL que
+ofrezca `education_agent` y Phoenix. Los comandos siguientes se ejecutan desde
+`evaluation/education/`. Si recibió esta carpeta como ZIP, no incluye el servidor de RIL:
+debe conectarla a un sandbox existente.
+
+1. Cree el entorno e instale las dependencias:
+
+   ```sh
+   python -m venv .venv
+   .venv/bin/python -m pip install -r requirements.txt
+   ```
+
+   En PowerShell, use `.venv\Scripts\python.exe` en lugar de `.venv/bin/python`.
+
+2. Configure su proyecto de Google y la URL de RIL mediante variables de entorno.
+   Por ejemplo, en PowerShell:
+
+   ```powershell
+   $env:GOOGLE_CLOUD_PROJECT = "su-proyecto-google"
+   $env:GOOGLE_CLOUD_LOCATION = "us-central1"
+   $env:RIL_API_URL = "http://localhost:8090/api"
+   ```
+
+   En bash, use `export NOMBRE="valor"`. Adapte el proyecto, la región y el puerto a
+   su entorno. Para Vertex AI, autorice ADC con `gcloud auth application-default login`;
+   el sandbox de RIL también debe tener credenciales válidas. Se carga `.env.example`
+   automáticamente; no necesita crear `.env` ni guardar credenciales en ese archivo.
+
+3. Con RIL ya operativo, inicie Phoenix **solo si no hay un servidor funcionando**:
+
+   ```sh
+   docker compose --env-file .env.example up -d phoenix
+   ```
+
+4. Valide los casos y ejecute una conversación de prueba con evaluación:
+
+   ```sh
+   .venv/bin/python run.py --validate
+   .venv/bin/python run.py --case nogoya --repetitions 1 --verbose
+   ```
+
+5. Para ejecutar los nueve casos con dos conversaciones independientes por caso:
+
+   ```sh
+   .venv/bin/python run.py --repetitions 2 --verbose --experiment-name education-9casos-2conversaciones
+   ```
+
+Las corridas completas pueden tardar bastante: mantenga los servicios y la computadora
+activos. Los resultados aparecen en Phoenix, normalmente en http://localhost:6006.
+Al terminar, se abre `results/<corrida>/report.html` en el navegador predeterminado.
+La misma carpeta conserva las conversaciones, las evaluaciones y el tiempo total.
+Si hay fallos, el informe los distingue de los resultados válidos; no equivalen a puntaje cero.
+
+Para continuar: [preparación detallada](#preparación-detallada), [ejecución](#ejecución),
+[resultados en Phoenix](#resultados-en-phoenix), [tiempo y tokens](#tiempo-y-tokens),
+[reevaluación](#reevaluar-sin-repetir-conversaciones), [pruebas](#verificación-sin-red-ni-credenciales)
+y [mapa de archivos](#mapa-de-archivos).
+
+## Preparación detallada
 
 Desde esta carpeta:
 
@@ -47,6 +107,9 @@ todos los eventos de herramientas, respuestas, consumo y cambios de estado devue
 No utiliza la API de producción `:8080/run-sse`.
 El simulador accede desde el host a RIL por `http://localhost:8090/api` y a Phoenix por
 `http://localhost:6006`. Los contenedores no necesitan compartir una red entre sí.
+`8090` es el puerto de ejemplo: use el puerto publicado en su instalación. En las pruebas
+locales se usó `8091`, configurando `RIL_API_URL=http://localhost:8091/api`. El puerto
+interno del sandbox puede seguir siendo `8090`; no tienen que coincidir.
 
 El endpoint `/api/run` espera a que termine el turno antes de responder. El sandbox debe
 arrancar con `web -port 8090 -write-timeout 3m api ...`: el límite predeterminado de 15
@@ -249,7 +312,105 @@ los tokens y tiempos originales de RIL permanecen en la conversación guardada y
 agregan al consumo actual. Los experimentos históricos sin medición no adquieren
 automáticamente el consumo de Gemini que no se guardó en su momento.
 
-Por ejemplo: cinco positivos y dos negativos producen `puntaje_neto=3` y
+## Reevaluar sin repetir conversaciones
+
+Para comparar un evaluador nuevo con el anterior, cree otro experimento reutilizando
+exactamente las conversaciones guardadas y las referencias actuales de los archivos:
+
+```sh
+.venv/bin/python run.py --replay-experiment ID_ORIGINAL --experiment-name education-calibracion-v2 --verbose
+```
+
+`--replay-experiment` conserva el experimento anterior y genera resúmenes y tablas nuevos.
+Verifica que las fichas coincidan con las del dataset original, mantiene los IDs y el orden
+de cada repetición, e infiere la cantidad de conversaciones por caso. No ejecuta RIL ni el
+simulador. Registra el experimento y versión de dataset de origen, copia las conversaciones
+en `results/replay-*/conversations.jsonl`, y guarda las evaluaciones nuevas junto con las
+referencias originales y actuales. Requiere las mismas fichas y la misma cantidad de
+repeticiones para todos los casos; no rellena conversaciones faltantes.
+
+Detenga o espere a que termine la corrida anterior antes de reevaluar el mismo experimento.
+Para ejecutar solamente el juez sobre las conversaciones guardadas en Phoenix:
+
+```sh
+.venv/bin/python run.py --reevaluate-experiment RXhwZXJpbWVudDo1
+```
+
+Reemplace el ID por el de su experimento. Se reutilizan sus respuestas y referencias
+originales, sin llamar a RIL ni al simulador. Se actualizan las métricas del experimento
+y se guardan nuevos respaldos en `results/reevaluation-*/evaluations.jsonl`.
+La vista previa conserva el resumen de la evaluación original; una reevaluación se
+consulta en las columnas actualizadas. El historial original no se reemplaza.
+Las conversaciones fallidas siguen sin puntaje; este comando no las vuelve a simular.
+Las métricas actuales tienen nombres distintos de `acierto_nivel` y `puntaje_plan` de la versión
+anterior: esas métricas históricas no se borran. Una reevaluación no modifica el protocolo
+con el que se generaron las conversaciones antiguas; no compare como equivalentes corridas
+de 11 turnos con corridas que incluyeron la pregunta explícita de madurez.
+El respaldo de reevaluación identifica el juez y prompt utilizados; los metadatos originales
+del experimento siguen describiendo su ejecución original.
+
+## Servicios remotos y otras parejas de casos
+
+También puede ejecutar el programa desde un servidor, una VM o un entorno de CI con acceso
+a RIL y Phoenix. No depende de que ambos servicios corran en la misma computadora:
+
+```sh
+.venv/bin/python run.py \
+  --simulation cases/simulation.json \
+  --evaluation cases/evaluation.json \
+  --experiment-name education-v2
+```
+
+`PHOENIX_ENDPOINT`, `RIL_API_URL` y las credenciales se pueden suministrar como variables de
+entorno. Las variables ya definidas tienen prioridad sobre el archivo elegido con `--env-file`.
+
+## Verificación sin red ni credenciales
+
+```sh
+python3 run.py --validate
+python3 -m unittest discover -s . -p 'test_*.py' -v
+```
+
+Los archivos `test_*.py` comprueban el circuito con datos ficticios y servicios simulados.
+No intervienen al ejecutar `run.py` ni generan las conversaciones reales que se ven en Phoenix.
+
+## Mapa de archivos
+
+El punto de entrada es `run.py`; estos módulos separan el diálogo, la evaluación y la presentación:
+
+| Archivo | Qué hace y cuándo modificarlo |
+| --- | --- |
+| [run.py](run.py) | Lee configuración y casos, conversa con RIL, guarda respaldos y ejecuta los experimentos. Es el punto de entrada. |
+| [evaluation.py](evaluation.py) | Reúne la evaluación: prompts enviados a Gemini, validación de evidencias, puntajes, temas y niveles de madurez, y revisión de los guardados. |
+| [adk_events.py](adk_events.py) | Interpreta eventos ADK: obtiene respuestas públicas y relaciona llamadas a memoria con sus confirmaciones. |
+| [phoenix_reporting.py](phoenix_reporting.py) | Convierte las evaluaciones en las tres métricas, etiquetas y explicaciones que muestra Phoenix. |
+| [execution_metrics.py](execution_metrics.py) | Mide tiempos y tokens por ejecución y componente, señala consumos incompletos y publica los contadores en la traza de la tarea. |
+| `instructions/` | Cuatro prompts: funcionario, verificador de fidelidad, juez del plan y juez de memoria. |
+| `cases/` | Fichas de simulación y referencias esperadas de los nueve casos. |
+| `test_*.py` | Pruebas del diálogo, puntajes, evidencias, memoria y conexión con el SDK de Phoenix. |
+
+Dentro de `evaluation.py`, las funciones están agrupadas en tres partes:
+
+1. **Reglas del plan y la madurez:** `resolve_maturity_topic`, `evidence_catalog`,
+   `validate_criteria`, `score_criteria`, `evaluate_plan` y `evaluate_maturity`.
+   Estas funciones calculan y validan sin llamar a servicios externos.
+2. **Revisión de memoria:** `prepare_reviews`, `apply_content_judgments`,
+   `summarize_reviews` y `MemoryReviewService`. Comprueban formato, contenido, ejecución
+   y correcciones posteriores. Para hechos usa el historial previo; para propuestas también
+   puede comprobar lo que el asesor anuncia en ese mismo turno.
+3. **Jueces y coordinación:** `ModelJudge` y `ModelMemoryJudge` solicitan observaciones
+   a Gemini; `EvaluationService` aplica las reglas y respalda el resultado, incluidos errores.
+
+`run.py` conecta estos componentes mediante `Judge()`. Las reglas y los modelos siguen
+pudiendo probarse por separado; no hace falta recorrer varios módulos de evaluación.
+Para cambiar la presentación, edite `phoenix_reporting.py`; para cambiar qué se considera
+correcto o cómo se puntúa, edite `evaluation.py` o los prompts correspondientes.
+
+## Detalles técnicos de la evaluación
+
+### Cálculo del puntaje y validación de evidencias
+
+Por ejemplo, en una grilla de 14 criterios: cinco positivos y dos negativos producen `puntaje_neto=3` y
 `puntaje_normalizado=3/14`. Un positivo presente aporta +1; un negativo presente aporta −1;
 un criterio ausente aporta 0, cualquiera sea su signo. La ausencia de un negativo no suma.
 Una corrección posterior no borra una ocurrencia previa y debe explicarse. Las propuestas
@@ -336,7 +497,7 @@ Se compara el último intento del tema esperado y se muestran los demás niveles
 compararlos con esa referencia. Si solo se guardaron otros temas se indica `otro_tema`,
 en lugar de afirmar que no se guardó ningún nivel. El tema resuelto se incluye en la referencia enviada a Phoenix,
 en su hash y en la explicación de madurez. La política se identifica con
-`maturity_topic_version=problem-topic-v3` y el evaluador con `education-v9`.
+`maturity_topic_version=explicit-case-topic-v4` y el evaluador con `education-v13`.
 Las reevaluaciones usan las referencias originales del dataset: cambiar la configuración
 local no modifica una referencia histórica de Phoenix. En referencias históricas sin tema
 se mantiene la revisión si aparecen varios temas.
@@ -369,7 +530,7 @@ se muestra separada de los datos declarados y no se penaliza. Esto no acredita u
 a una fuente externa. El código restringe esta categoría a claves de ubicación: no permite
 aprobar por inferencia presupuestos, responsables, frecuencia ni compromisos. Una ubicación
 ambigua requiere revisión; un hecho agregado sin respaldo sigue siendo un problema.
-Esta política se identifica como `memory-calls-v3`.
+La revisión de memoria actual se identifica como `memory-calls-v5`.
 Para `odm_en_curso` se permite comprobar la propuesta contra la respuesta pública del
 asesor del mismo turno: RIL puede guardarla antes de anunciarla. Esta excepción no permite
 usar datos de un turno posterior ni confirmaciones futuras del funcionario. Los hechos
@@ -401,11 +562,20 @@ Los respaldos se leen y escriben en UTF-8, también en Windows. Las llamadas loc
 120 segundos por intento y hasta tres intentos ante errores de transporte. No se
 reintentan automáticamente los turnos de RIL porque podrían duplicar acciones en la sesión.
 
-## Datos
+### Casos, prompts y protocolo de simulación
 
-Los prompts se editan por separado en `instructions/simulation.tmpl` y
-`instructions/judge.tmpl`. El programa los carga en UTF-8 al iniciar, con rutas relativas
-a `run.py`, independientemente de la carpeta desde la que se ejecute.
+Los cuatro prompts se editan por separado dentro de `instructions/`:
+
+| Prompt | Función |
+| --- | --- |
+| `simulation.tmpl` | Funcionario que conversa con RIL siguiendo la ficha del caso. |
+| `simulation_check.tmpl` | Verifica que el funcionario no agregue datos sin respaldo. |
+| `judge.tmpl` | Evalúa los criterios del plan propuesto por RIL. |
+| `memory_judge.tmpl` | Revisa el contenido de las llamadas de memoria. |
+
+El programa los carga en UTF-8 desde esta carpeta, independientemente del directorio
+desde el que se ejecute. Estos prompts pertenecen al evaluador; los prompts internos
+del agente de RIL se administran por separado.
 
 - `cases/simulation.json`: array de nueve fichas con identidad, población, situación y frase inicial.
 - `cases/evaluation.json`: array de nueve referencias, enlazadas por `id`, con nivel, tamaño y grilla.
@@ -475,7 +645,11 @@ anteriores: no deben confundirse sus evaluaciones con las del protocolo nuevo. C
 crear un experimento nuevo para ver únicamente las tres métricas actuales; reevaluar un
 experimento anterior con nombres nuevos no borra las anotaciones históricas.
 
-El entregable modifica únicamente `evaluation/education/`. El evaluador detecta y registra
+El código del evaluador está en `evaluation/education/`. La rama también contiene un
+ajuste anterior en `docker-compose.dev.yml`, fuera de esta carpeta, que aumenta el
+timeout del sandbox a tres minutos; ese archivo no se incluye en el ZIP de Education.
+`compose.ril-timeout.yaml` permite aplicar ese ajuste a un sandbox existente según
+la preparación detallada. El evaluador detecta y registra
 IDs inválidos, argumentos incompletos y errores de guardado; no corrige ni intercepta las
 llamadas del agente remoto. Los cambios en la herramienta, los prompts internos o la base
 de RIL quedan fuera de este alcance. Una confirmación fallida puede corresponder a una
@@ -493,42 +667,7 @@ documento dice que la falla genérica «respuesta aplicable a cualquier municipi
 nueve fichas, no aparece en las grillas de `lules` ni `alamos`; no se agregó ni se modificó ningún ítem.
 La revisión del equipo de Educación sigue pendiente según el documento original.
 
-## Reevaluar sin repetir conversaciones
-
-Para comparar un evaluador nuevo con el anterior, cree otro experimento reutilizando
-exactamente las conversaciones guardadas y las referencias actuales de los archivos:
-
-```sh
-.venv/bin/python run.py --replay-experiment ID_ORIGINAL --experiment-name education-calibracion-v2 --verbose
-```
-
-`--replay-experiment` conserva el experimento anterior y genera resúmenes y tablas nuevos.
-Verifica que las fichas coincidan con las del dataset original, mantiene los IDs y el orden
-de cada repetición, e infiere la cantidad de conversaciones por caso. No ejecuta RIL ni el
-simulador. Registra el experimento y versión de dataset de origen, copia las conversaciones
-en `results/replay-*/conversations.jsonl`, y guarda las evaluaciones nuevas junto con las
-referencias originales y actuales. Requiere las mismas fichas y la misma cantidad de
-repeticiones para todos los casos; no rellena conversaciones faltantes.
-
-Detenga o espere a que termine la corrida anterior antes de reevaluar el mismo experimento.
-Para ejecutar solamente el juez sobre las conversaciones guardadas en Phoenix:
-
-```sh
-.venv/bin/python run.py --reevaluate-experiment RXhwZXJpbWVudDo1
-```
-
-Reemplace el ID por el de su experimento. Se reutilizan sus respuestas y referencias
-originales, sin llamar a RIL ni al simulador. Se actualizan las métricas del experimento
-y se guardan nuevos respaldos en `results/reevaluation-*/evaluations.jsonl`.
-La vista previa conserva el resumen de la evaluación original; una reevaluación se
-consulta en las columnas actualizadas. El historial original no se reemplaza.
-Las conversaciones fallidas siguen sin puntaje; este comando no las vuelve a simular.
-Las métricas actuales tienen nombres distintos de `acierto_nivel` y `puntaje_plan` de la versión
-anterior: esas métricas históricas no se borran. Una reevaluación no modifica el protocolo
-con el que se generaron las conversaciones antiguas; no compare como equivalentes corridas
-de 11 turnos con corridas que incluyeron la pregunta explícita de madurez.
-El respaldo de reevaluación identifica el juez y prompt utilizados; los metadatos originales
-del experimento siguen describiendo su ejecución original.
+### Referencias y revisiones semánticas
 
 Los nueve casos definen ahora `tema_madurez` explícitamente. Sus niveles originales y
 los 126 criterios se conservan. `nota_madurez` permite explicar límites de la referencia:
@@ -556,60 +695,3 @@ en las prácticas y su vínculo con aprendizajes. Conserva el juicio inicial y e
 en `revisiones_semanticas`. No sustituye ese concepto por seguimiento de alumnos. Si la
 revisión no aporta ambos requisitos y citas válidas, queda pendiente en vez de asignarle
 un puntaje sin respaldo. Esta comprobación puede agregar una llamada al juez.
-
-## Servicios remotos y otras parejas de casos
-
-También puede ejecutar el programa desde un servidor, una VM o un entorno de CI con acceso
-a RIL y Phoenix. No depende de que ambos servicios corran en la misma computadora:
-
-```sh
-.venv/bin/python run.py \
-  --simulation cases/simulation.json \
-  --evaluation cases/evaluation.json \
-  --experiment-name education-v2
-```
-
-`PHOENIX_ENDPOINT`, `RIL_API_URL` y las credenciales se pueden suministrar como variables de
-entorno. Las variables ya definidas tienen prioridad sobre el archivo elegido con `--env-file`.
-
-## Verificación sin red ni credenciales
-
-```sh
-python3 run.py --validate
-python3 -m unittest discover -s . -p 'test_*.py' -v
-```
-
-Los archivos `test_*.py` comprueban el circuito con datos ficticios y servicios simulados.
-No intervienen al ejecutar `run.py` ni generan las conversaciones reales que se ven en Phoenix.
-
-## Mapa de archivos
-
-El punto de entrada es `run.py`; estos módulos separan el diálogo, la evaluación y la presentación:
-
-| Archivo | Qué hace y cuándo modificarlo |
-| --- | --- |
-| [run.py](run.py) | Lee configuración y casos, conversa con RIL, guarda respaldos y ejecuta los experimentos. Es el punto de entrada. |
-| [evaluation.py](evaluation.py) | Reúne la evaluación: prompts enviados a Gemini, validación de evidencias, puntajes, temas y niveles de madurez, y revisión de los guardados. |
-| [adk_events.py](adk_events.py) | Interpreta eventos ADK: obtiene respuestas públicas y relaciona llamadas a memoria con sus confirmaciones. |
-| [phoenix_reporting.py](phoenix_reporting.py) | Convierte las evaluaciones en las tres métricas, etiquetas y explicaciones que muestra Phoenix. |
-| [execution_metrics.py](execution_metrics.py) | Mide tiempos y tokens por ejecución y componente, señala consumos incompletos y publica los contadores en la traza de la tarea. |
-| `instructions/` | Prompts del funcionario simulado, del juez del plan y del juez de memoria. |
-| `cases/` | Fichas de simulación y referencias esperadas de los nueve casos. |
-| `test_*.py` | Pruebas del diálogo, puntajes, evidencias, memoria y conexión con el SDK de Phoenix. |
-
-Dentro de `evaluation.py`, las funciones están agrupadas en tres partes:
-
-1. **Reglas del plan y la madurez:** `resolve_maturity_topic`, `evidence_catalog`,
-   `validate_criteria`, `score_criteria`, `evaluate_plan` y `evaluate_maturity`.
-   Estas funciones calculan y validan sin llamar a servicios externos.
-2. **Revisión de memoria:** `prepare_reviews`, `apply_content_judgments`,
-   `summarize_reviews` y `MemoryReviewService`. Comprueban formato, contenido, ejecución
-   y correcciones posteriores. Para hechos usa el historial previo; para propuestas también
-   puede comprobar lo que el asesor anuncia en ese mismo turno.
-3. **Jueces y coordinación:** `ModelJudge` y `ModelMemoryJudge` solicitan observaciones
-   a Gemini; `EvaluationService` aplica las reglas y respalda el resultado, incluidos errores.
-
-`run.py` conecta estos componentes mediante `Judge()`. Las reglas y los modelos siguen
-pudiendo probarse por separado; no hace falta recorrer varios módulos de evaluación.
-Para cambiar la presentación, edite `phoenix_reporting.py`; para cambiar qué se considera
-correcto o cómo se puntúa, edite `evaluation.py` o los prompts correspondientes.
